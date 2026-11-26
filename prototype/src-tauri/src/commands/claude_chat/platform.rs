@@ -4,7 +4,7 @@ use std::{
     net::TcpListener,
     os::windows::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     sync::{atomic::{AtomicU64, Ordering}, Condvar, Mutex},
     thread::sleep,
     time::{Duration, Instant},
@@ -224,6 +224,8 @@ struct Session {
     child: Child,
     _job: ProcessJob,
     hwnd: isize,
+    hidden: bool,
+    saved_rect: Option<(i32, i32, i32, i32)>,
     owner: Option<String>,
 }
 
@@ -326,6 +328,123 @@ unsafe extern "system" fn find_edge_window(hwnd: HWND, pointer: LPARAM) -> i32 {
     1
 }
 
+fn find_edge_hwnd(pid: u32) -> isize {
+    let mut query = (pid, 0isize);
+    unsafe { EnumWindows(Some(find_edge_window), &mut query as *mut _ as isize); }
+    query.1
+}
+
+const OFF_SCREEN_POS: i32 = -24000;
+
+/// Moves Edge off-screen as a tool window while keeping WS_VISIBLE set.
+/// Using SW_HIDE marks Chromium's WebContents as Visibility::HIDDEN, which
+/// pauses requestAnimationFrame/compositing and triggers sleeping/throttling
+/// until the user manually opens the browser window.
+fn park_window_hidden(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = hwnd as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } { return None; }
+    unsafe {
+        let previous = GetForegroundWindow();
+        let mut rect: RECT = std::mem::zeroed();
+        let saved = if GetWindowRect(hwnd, &mut rect) != 0 {
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            (rect.left > -10_000 && rect.top > -10_000 && w >= 400 && h >= 300)
+                .then_some((rect.left, rect.top, w, h))
+        } else {
+            None
+        };
+        // Un-maximize/un-minimize so SetWindowPos can park it off-screen at full viewport size.
+        if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        // Toggling visibility around GWL_EXSTYLE ensures Windows removes the taskbar button immediately.
+        ShowWindow(hwnd, SW_HIDE);
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            OFF_SCREEN_POS,
+            OFF_SCREEN_POS,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if !previous.is_null() && previous != hwnd && IsWindow(previous) != 0 && GetForegroundWindow() != previous {
+            SetForegroundWindow(previous);
+        }
+        saved
+    }
+}
+
+fn show_window_onscreen(hwnd: isize, saved_rect: Option<(i32, i32, i32, i32)>) {
+    let hwnd = hwnd as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } { return; }
+    let (x, y, w, h) = saved_rect.unwrap_or((120, 100, 1100, 760));
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next_ex = (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// Disables Edge Sleeping Tabs and Efficiency Mode in the isolated profile preferences
+/// so the background claude.ai tab never freezes or gets throttled over time.
+fn configure_edge_preferences(profile: &std::path::Path) {
+    let default_dir = profile.join("Default");
+    if std::fs::create_dir_all(&default_dir).is_err() { return; }
+    let prefs_path = default_dir.join("Preferences");
+    let mut root = if prefs_path.is_file() {
+        match std::fs::read_to_string(&prefs_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        {
+            Some(v) if v.is_object() => v,
+            _ => return,
+        }
+    } else {
+        serde_json::json!({})
+    };
+
+    fn set_bool(root: &mut serde_json::Value, path: &[&str], val: bool) {
+        let mut cur = root;
+        for &key in &path[..path.len() - 1] {
+            if !cur.get(key).is_some_and(|v| v.is_object()) {
+                cur[key] = serde_json::json!({});
+            }
+            cur = &mut cur[key];
+        }
+        cur[path[path.len() - 1]] = serde_json::Value::Bool(val);
+    }
+
+    set_bool(&mut root, &["edge", "sleeping_tabs", "enabled"], false);
+    set_bool(&mut root, &["edge", "sleeping_tabs", "auto_discard_enabled"], false);
+    set_bool(&mut root, &["perf_center", "efficiency_mode_toggle"], false);
+    set_bool(&mut root, &["perf_center", "efficiency_mode_on_power"], false);
+    set_bool(&mut root, &["perf_center", "efficiency_mode", "sync_windows_energy_saver_toggle"], false);
+
+    if let Ok(serialized) = serde_json::to_string(&root) {
+        if let Err(e) = std::fs::write(&prefs_path, serialized) {
+            log::warn!("Claude Chat failed to update Edge Preferences: {e}");
+        }
+    }
+}
+
 fn extension_content_hash(manifest: &str, background: &str, content: &str, ws_hook: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for chunk in [manifest.as_bytes(), b"\0", background.as_bytes(), b"\0", content.as_bytes(), b"\0", ws_hook.as_bytes()] {
@@ -405,6 +524,9 @@ fn kill_stale_profile_edge(profile: &std::path::Path) {
     );
     let _ = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(0x08000000)
         .status();
 }
@@ -440,6 +562,7 @@ fn edge_log_path() -> Option<PathBuf> {
 }
 
 fn log_recent_edge_log_tail() {
+    if !cfg!(debug_assertions) { return; }
     let Some(path) = edge_log_path() else { return; };
     let Ok(mut file) = std::fs::File::open(&path) else {
         log::warn!("Claude Chat Edge log snapshot: cannot open {}", path.display());
@@ -491,6 +614,18 @@ static EDGE_LOG_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn ensure(visible: bool) -> Result<(), String> {
     let mut slot = SESSION.lock().map_err(|e| e.to_string())?;
+    // If Edge started slowly and its window appeared after the initial search, attach to it instead of respawning.
+    if let Some(s) = slot.as_mut() {
+        if s.child.try_wait().ok().flatten().is_none() && (s.hwnd == 0 || unsafe { IsWindow(s.hwnd as HWND) == 0 }) {
+            let found = find_edge_hwnd(s.child.id());
+            if found != 0 {
+                s.hwnd = found;
+                if s.hidden {
+                    if let Some(rect) = park_window_hidden(found) { s.saved_rect = Some(rect); }
+                }
+            }
+        }
+    }
     let alive = slot.as_mut().is_some_and(|s| s.child.try_wait().ok().flatten().is_none() && unsafe { IsWindow(s.hwnd as HWND) != 0 });
     if !alive {
         if let Some(mut old) = slot.take() { let _ = old.child.kill(); let _ = old.child.wait(); }
@@ -507,6 +642,7 @@ fn ensure(visible: bool) -> Result<(), String> {
         // Terminate any orphaned Edge left over from a previous app instance using our isolated profile,
         // so the new Edge starts cleanly with the fresh extension config and does not delegate to a stale process.
         kill_stale_profile_edge(&profile);
+        configure_edge_preferences(&profile);
         let ext_dir = prepare_extension_dir(port, &token, &profile)?;
         if let Ok(mut guard) = BRIDGE.lock() {
             if let Some(state) = guard.as_mut() {
@@ -518,30 +654,48 @@ fn ensure(visible: bool) -> Result<(), String> {
         let edge_log = profile.join("edge.log");
         let _ = std::fs::remove_file(&edge_log);
         let log_epoch = EDGE_LOG_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-        start_edge_log_tailer(edge_log.clone(), log_epoch);
-        log::info!("Claude Chat launching Edge: exe={}, profile={}, ext={}, log={}",
-            exe.display(), profile.display(), ext_dir.display(), edge_log.display());
+        if cfg!(debug_assertions) {
+            start_edge_log_tailer(edge_log.clone(), log_epoch);
+        }
+        log::info!("Claude Chat launching Edge: exe={}, profile={}, ext={}, logging={}",
+            exe.display(), profile.display(), ext_dir.display(), cfg!(debug_assertions));
         let job = ProcessJob::create()?;
+        let mut args = vec![
+            format!("--user-data-dir={}", profile.display()),
+            format!("--load-extension={}", ext_dir.display()),
+        ];
+        // `--enable-logging` makes Edge allocate a visible console window in GUI
+        // release builds (windows_subsystem = "windows", no parent stdio/console).
+        if cfg!(debug_assertions) {
+            args.push("--enable-logging".into());
+            args.push(format!("--log-file={}", edge_log.display()));
+            args.push("--v=0".into());
+            args.push("--vmodule=*service_worker*=1,*extension*=1".into());
+        }
+        args.extend([
+            "--no-first-run".into(),
+            "--no-default-browser-check".into(),
+            "--disable-sync".into(),
+            "--mute-audio".into(),
+            "--window-size=1100,760".into(),
+            "--hide-crash-restore-bubble".into(),
+            "--disable-session-crashed-bubble".into(),
+            "--disable-background-timer-throttling".into(),
+            "--disable-backgrounding-occluded-windows".into(),
+            "--disable-renderer-backgrounding".into(),
+            "--disable-background-media-suspend".into(),
+            "--disable-ipc-flooding-protection".into(),
+            "--disable-hang-monitor".into(),
+            // Verified against Edge's binary: disables Windows EcoQoS Efficiency Mode,
+            // Sleeping Tabs / Page Freeze, timer/CPU/FPS throttling and window occlusion.
+            "--disable-features=UseEcoQoSForBackgroundProcess,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,msEdgeEfficiencyMode,msEfficiencyModeV2,msEdgeEfficiencyModeChildProcessBatterySaver,msEdgeSyncEfficiencyModeWithWindowsEnergySaver,msAutomaticTabFreeze,msEnableAutomaticTabFreeze,msFreezeOnMemoryPressure,FreezeFramesOnVisibility,msEnableProcessTimerThrottling,msEnablePowerSavingModePhasedThrottlingForTimers,msEdgeAdaptiveCPUThrottling,msEdgeGlobalFrameRateThrottling,PageFreeze".into(),
+            "https://claude.ai/new".into(),
+        ]);
         let child = Command::new(&exe)
-            .args([
-                &format!("--user-data-dir={}", profile.display()),
-                &format!("--load-extension={}", ext_dir.display()),
-                "--enable-logging",
-                &format!("--log-file={}", edge_log.display()),
-                "--v=0",
-                "--vmodule=*service_worker*=1,*extension*=1",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-sync",
-                "--mute-audio",
-                "--hide-crash-restore-bubble",
-                "--disable-session-crashed-bubble",
-                "--disable-background-timer-throttling",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-renderer-backgrounding",
-                "--disable-features=msEdgeSleepingTabs,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion",
-                "https://claude.ai/new",
-            ])
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .spawn()
             .map_err(|e| format!("Не удалось запустить Microsoft Edge: {e}"))?;
@@ -550,26 +704,32 @@ fn ensure(visible: bool) -> Result<(), String> {
         let _ = job.assign(child.as_raw_handle() as HANDLE);
 
         let pid = child.id();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut hwnd = 0isize;
         while Instant::now() < deadline {
-            let mut query = (pid, 0isize);
-            unsafe { EnumWindows(Some(find_edge_window), &mut query as *mut _ as isize); }
-            if query.1 != 0 { hwnd = query.1; break; }
+            hwnd = find_edge_hwnd(pid);
+            if hwnd != 0 { break; }
             sleep(Duration::from_millis(80));
         }
-        if !visible && hwnd != 0 {
-            unsafe { ShowWindow(hwnd as HWND, SW_HIDE); }
-        }
-        log::info!("Claude Chat Edge started (pid={pid}, hwnd={hwnd})");
-        *slot = Some(Session { child, _job: job, hwnd, owner: None });
+        let saved_rect = if !visible && hwnd != 0 {
+            park_window_hidden(hwnd)
+        } else {
+            None
+        };
+        log::info!("Claude Chat Edge started (pid={pid}, hwnd={hwnd}, hidden={})", !visible);
+        *slot = Some(Session { child, _job: job, hwnd, hidden: !visible, saved_rect, owner: None });
     }
     if visible {
-        if let Some(s) = slot.as_ref() {
+        if let Some(s) = slot.as_mut() {
             if s.hwnd != 0 {
-                unsafe {
-                    ShowWindow(s.hwnd as HWND, SW_RESTORE);
-                    SetForegroundWindow(s.hwnd as HWND);
+                if s.hidden {
+                    show_window_onscreen(s.hwnd, s.saved_rect);
+                    s.hidden = false;
+                } else {
+                    unsafe {
+                        ShowWindow(s.hwnd as HWND, SW_RESTORE);
+                        SetForegroundWindow(s.hwnd as HWND);
+                    }
                 }
             }
         }
@@ -580,10 +740,16 @@ fn ensure(visible: bool) -> Result<(), String> {
 pub fn open(visible: bool) -> Result<(), String> { ensure(visible) }
 
 pub fn hide() -> Result<(), String> {
-    let slot = SESSION.lock().map_err(|e| e.to_string())?;
-    if let Some(s) = slot.as_ref() {
+    let mut slot = SESSION.lock().map_err(|e| e.to_string())?;
+    if let Some(s) = slot.as_mut() {
+        if s.hwnd == 0 || unsafe { IsWindow(s.hwnd as HWND) == 0 } {
+            s.hwnd = find_edge_hwnd(s.child.id());
+        }
         if s.hwnd != 0 && unsafe { IsWindow(s.hwnd as HWND) != 0 } {
-            unsafe { ShowWindow(s.hwnd as HWND, SW_HIDE); }
+            if !s.hidden {
+                if let Some(rect) = park_window_hidden(s.hwnd) { s.saved_rect = Some(rect); }
+                s.hidden = true;
+            }
         }
     }
     Ok(())
@@ -593,6 +759,7 @@ pub fn visible() -> Result<bool, String> {
     let mut slot = SESSION.lock().map_err(|e| e.to_string())?;
     Ok(slot.as_mut().is_some_and(|s| {
         s.child.try_wait().ok().flatten().is_none()
+            && !s.hidden
             && s.hwnd != 0
             && unsafe { IsWindow(s.hwnd as HWND) != 0 && IsWindowVisible(s.hwnd as HWND) != 0 }
     }))
