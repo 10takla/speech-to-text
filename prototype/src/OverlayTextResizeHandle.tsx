@@ -37,7 +37,7 @@ export default function OverlayTextResizeHandle() {
   };
 
   return <div ref={handle} className="overlay-text-resize-handle" role="separator" tabIndex={0}
-    aria-label="Высота текста озвучки" aria-orientation="horizontal" aria-valuenow={Math.round(height)}
+    aria-label="Высота текста" aria-orientation="horizontal" aria-valuenow={Math.round(height)}
     title="Потяните, чтобы изменить высоту текста"
     onPointerDown={event => {
       if (event.button !== 0) return;

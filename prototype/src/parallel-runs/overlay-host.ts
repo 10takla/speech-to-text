@@ -33,6 +33,7 @@ export function initializeOverlayHost() {
   const autoSizer = enableWindowAutoSizing('overlay-container', {
     nativeResizeCommand: 'resize_overlay_to_content', resizeDelayMs: 16,
     keepCenterOnResize: () => windowController?.preserveCenterOnResize ?? false,
+    anchorRightOnResize: () => windowController?.anchorRightOnResize ?? false,
     onResizeSettled: () => { windowController?.finishPreviewResize(); },
   });
   const windowController = isAndroid ? null : createOverlayWindowController({
@@ -129,7 +130,7 @@ export function initializeOverlayHost() {
     starting = true;
     const first = runs.length === 0;
     const id = crypto.randomUUID();
-    const view = createOverlayRunView(id, !isAndroidBubble);
+    const view = createOverlayRunView(id, !isAndroidBubble, windowController);
     const run = { id, disposeView: view.dispose, outputFinished: false } as Run;
     run.session = createRecordingSession({
       runId: id, container: view.element, settings: selected,

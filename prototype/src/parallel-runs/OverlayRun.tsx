@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom';
 import RecordingTranscriptPreview from '../RecordingTranscriptPreview';
 import type { RecordingPreview } from '../recording-transcript';
 import OverlaySteps, { type OverlayStepStatus } from '../OverlaySteps';
+import OverlayWidthResizeHandles, { OverlayWidthResizeContext, type OverlayWidthResizeHandler } from '../OverlayWidthResizeHandles';
 import { SpeechScopeContext } from '../speech-playback-control';
 
 export function OverlayRuns() {
@@ -13,7 +14,11 @@ export function OverlayRuns() {
   </div>;
 }
 
-export function OverlayRun({ target, showWaveform = true }: { target: HTMLElement; showWaveform?: boolean }) {
+export function OverlayRun({ target, showWaveform = true, widthResize = null }: {
+  target: HTMLElement;
+  showWaveform?: boolean;
+  widthResize?: OverlayWidthResizeHandler | null;
+}) {
   const [preview, setPreview] = useState<RecordingPreview>({ text: '', fragments: [] });
   const [steps, setSteps] = useState<readonly OverlayStepStatus[]>([]);
   useEffect(() => {
@@ -26,7 +31,7 @@ export function OverlayRun({ target, showWaveform = true }: { target: HTMLElemen
       target.removeEventListener('overlay-steps', steps);
     };
   }, [target]);
-  return (<>
+  return (<OverlayWidthResizeContext.Provider value={widthResize}>
       <div className={`overlay-content${steps.length ? ' overlay-content--steps' : ''}${steps.some(step => step.status === 'error') ? ' overlay-content--step-errors' : ''}`}>
         <div className="overlay-header" data-role="overlay-drag-handle">
           <div className={`status-indicator${steps.length ? ' status-indicator--steps' : ''}`}>
@@ -47,6 +52,7 @@ export function OverlayRun({ target, showWaveform = true }: { target: HTMLElemen
         </div>
 
         <div className="overlay-body">
+          <OverlayWidthResizeHandles placement="body" />
           <div className="transcription-preview hidden" data-role="live-preview">
             <RecordingTranscriptPreview {...preview} />
           </div>
@@ -60,15 +66,15 @@ export function OverlayRun({ target, showWaveform = true }: { target: HTMLElemen
         </div>
       </div>
 
-  </>);
+  </OverlayWidthResizeContext.Provider>);
 }
 
-export function createOverlayRunView(id: string, showWaveform = true) {
+export function createOverlayRunView(id: string, showWaveform = true, widthResize: OverlayWidthResizeHandler | null = null) {
   const element = document.createElement('section');
   element.className = 'overlay-run overlay-content-hidden';
   element.dataset.runId = id;
   document.getElementById('overlay-runs')!.append(element);
   const root = createRoot(element);
-  flushSync(() => root.render(<OverlayRun target={element} showWaveform={showWaveform} />));
+  flushSync(() => root.render(<OverlayRun target={element} showWaveform={showWaveform} widthResize={widthResize} />));
   return { element, dispose: () => { root.unmount(); element.remove(); } };
 }

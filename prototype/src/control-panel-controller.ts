@@ -1,4 +1,4 @@
-import { resetGeneralSettings, loadSettings, parseSettingsJson, saveSettings as persistSettings, saveSettingsPreservingOverlayPosition as persistSettingsPreservingOverlayPosition } from './config';
+import { resetGeneralSettings, loadSettings, parseSettingsJson, saveSettings as persistSettings, saveSettingsPreservingOverlayPosition as persistSettingsPreservingOverlayPosition, SETTINGS_STORAGE_KEY } from './config';
 import { scenarioBindings, scenarioStopBindings } from './scenario-triggers';
 import { isTriggerStep } from './scenario';
 import { confirmAction } from './confirmation-dialog';
@@ -234,6 +234,7 @@ function autoFitInputWidth(input: HTMLInputElement, minChars = 1) {
   };
   input.addEventListener('input', update);
   input.addEventListener('change', update);
+  input.addEventListener('autofit', update);
   update();
 }
 
@@ -979,6 +980,19 @@ overlayMaxWidthPercent.addEventListener('input', () => {
   showOverlayWidthPreview();
 });
 
+window.addEventListener('storage', (event) => {
+  if (event.key && event.key !== SETTINGS_STORAGE_KEY) return;
+  const latest = loadSettings();
+  settings.position = latest.position;
+  settings.overlayMaxWidthPercent = latest.overlayMaxWidthPercent;
+  if (document.activeElement !== overlayMaxWidthPercent && document.activeElement !== overlayMaxWidthSlider) {
+    const value = String(latest.overlayMaxWidthPercent ?? 50);
+    overlayMaxWidthPercent.value = value;
+    overlayMaxWidthSlider.value = value;
+    overlayMaxWidthPercent.dispatchEvent(new Event('autofit'));
+  }
+});
+
 btnResetPos?.addEventListener('click', async () => {
   settings.position = null;
   saveSettings(settings);
@@ -1098,6 +1112,7 @@ function applyConfiguration(next: typeof settings) {
     liveChunkOverlap.value = String(settings.liveChunkOverlapSeconds ?? 0.5);
     overlayMaxWidthPercent.value = String(settings.overlayMaxWidthPercent ?? 50);
     overlayMaxWidthSlider.value = overlayMaxWidthPercent.value;
+    overlayMaxWidthPercent.dispatchEvent(new Event('autofit'));
     toggleOverlayMonitorMovement.checked = settings.overlayFollowCursorMonitor;
     refreshScenarioEditor();
     updateProviderBlocksVisibility();

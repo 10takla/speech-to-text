@@ -514,6 +514,15 @@ export function saveOverlayPosition(position: OverlayPosition): void {
   saveSettings(settings);
 }
 
+export function saveOverlayMaxWidthPercent(percent: number): void {
+  const settings = loadSettings();
+  const normalized = Number.isFinite(percent)
+    ? Math.round(Math.max(0, Math.min(100, percent)) * 10) / 10
+    : 50;
+  settings.overlayMaxWidthPercent = normalized;
+  saveSettings(settings);
+}
+
 // Алиасы для оверлея
 export type OverlayConfig = AppSettings;
 export const loadConfig = loadSettings;

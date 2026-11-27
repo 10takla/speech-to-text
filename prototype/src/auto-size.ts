@@ -14,6 +14,7 @@ export function enableWindowAutoSizing(
     nativeResizeCommand?: 'resize_overlay_to_content' | 'resize_control_panel_to_content';
     resizeDelayMs?: number;
     keepCenterOnResize?: () => boolean;
+    anchorRightOnResize?: () => boolean;
     onResizeSettled?: () => void;
   } = {},
 ): WindowAutoSizer | null {
@@ -56,10 +57,14 @@ export function enableWindowAutoSizing(
           if (!width || !height || (!forced && Math.abs(width - lastW) < 2 && Math.abs(height - lastH) < 2)) continue;
           if (options.nativeResizeCommand) {
             const { invoke } = await import('@tauri-apps/api/core');
+            const anchorRight = options.nativeResizeCommand === 'resize_overlay_to_content'
+              ? (options.anchorRightOnResize?.() ?? false)
+              : false;
             await invokeCommand(invoke, options.nativeResizeCommand, {
               width,
               height,
               keepCenter: options.keepCenterOnResize?.() ?? false,
+              ...(anchorRight ? { anchorRight: true } : {}),
             });
           } else {
             const [{ getCurrentWindow }, { LogicalSize }] = await Promise.all([

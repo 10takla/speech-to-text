@@ -18,12 +18,10 @@
   height: 4px;
   border-radius: 2px;
   background: rgba(148, 163, 184, 0.45);
-  pointer-events: auto;
-  cursor: pointer;
+  pointer-events: none;
+  cursor: text;
 
   &--current { background: rgba(148, 163, 184, 0.7); }
-  // The track can be clicked: it thickens under the cursor.
-  &:hover { height: 6px; margin-top: -1px; }
 
   .speech-bar-fill { height: 100%; border-radius: inherit; background: #10b981; }
 
@@ -36,6 +34,15 @@
     animation: speech-track-loading 1s linear infinite;
   }
   &--current .speech-bar-fill { background: #34d399; }
+}
+
+// Tracks are clickable only while audio is active and not during a text-selection drag.
+.speech-text--seekable:not(.speech-text--selecting) .speech-bar:not(.speech-bar--next) {
+  pointer-events: auto;
+  cursor: pointer;
+
+  // The track can be clicked: it thickens under the cursor.
+  &:hover { height: 6px; margin-top: -1px; }
 }
 
 @keyframes speech-track-loading {

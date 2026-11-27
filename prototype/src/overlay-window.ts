@@ -1,9 +1,15 @@
 import type { OverlayConfig, OverlayState } from './config';
-import { saveOverlayPosition } from './config';
+import { saveOverlayMaxWidthPercent, saveOverlayPosition } from './config';
 import { invokeCommand } from './tauri-commands';
 import type { Window as TauriWindow } from '@tauri-apps/api/window';
 
 type Invoke = typeof import('@tauri-apps/api/core').invoke;
+
+export interface OverlayWidthDragSession {
+  move(pointer: { clientX: number; screenX?: number }): number | null;
+  finish(): Promise<number | null>;
+  cancel(): Promise<void>;
+}
 
 interface OverlayWindowDependencies {
   container: HTMLElement;
@@ -20,6 +26,8 @@ export interface OverlayWindowController {
   readonly window: TauriWindow | null;
   readonly previewActive: boolean;
   readonly preserveCenterOnResize: boolean;
+  readonly anchorRightOnResize: boolean;
+  beginWidthResize(edge: 'left' | 'right', pointer: { clientX: number; screenX?: number }): OverlayWidthDragSession | null;
   initialize(window: TauriWindow): Promise<void>;
   restoreSavedPosition(): Promise<void>;
   initializeBrowser(): void;
@@ -51,6 +59,23 @@ export function createOverlayWindowController(dependencies: OverlayWindowDepende
   let nativePreviewAnchor: { centerX: number; y: number } | undefined;
   let windowVisibilityQueue: Promise<void> = Promise.resolve();
   let nativeDragInProgress = false;
+  type WidthDragState = {
+    edge: 'left' | 'right';
+    startClientX: number;
+    startScreenX: number;
+    useScreenX: boolean;
+    startWidth: number;
+    monitorWidth: number;
+    availableWidth: number;
+    minWidth: number;
+    maxWidth: number;
+    browserAnchorLeft: number;
+    browserAnchorRight: number;
+    activated: boolean;
+    lastPercent: number;
+  };
+  let widthDragState: WidthDragState | null = null;
+  let finishingWidthDrag: { anchorRight: boolean; browserAnchorLeft: number; browserAnchorRight: number } | null = null;
 
   function config() {
     return dependencies.getConfig();
@@ -59,6 +84,7 @@ export function createOverlayWindowController(dependencies: OverlayWindowDepende
   function syncMonitorTracking() {
     const shouldTrack = !!nativeWindow
       && !widthPreviewActive
+      && !widthDragState?.activated
       && !dependencies.isPinned?.()
       && config().overlayFollowCursorMonitor
       && (dependencies.getState() !== 'idle' || widthPreviewActive);
@@ -135,6 +161,7 @@ export function createOverlayWindowController(dependencies: OverlayWindowDepende
       }
     }
     if (generation !== maxWidthUpdateGeneration) return;
+    if (widthDragState?.activated) return;
     const maxWidth = percent === 0 ? availableWidth : Math.min(availableWidth, monitorWidth * percent / 100);
     container.style.setProperty('--overlay-max-width', `${maxWidth}px`);
     container.style.setProperty('--overlay-max-height', `${monitorHeight}px`);
@@ -261,8 +288,20 @@ export function createOverlayWindowController(dependencies: OverlayWindowDepende
     const keepContainerInViewport = () => {
       const rect = container.getBoundingClientRect();
       const maxTop = Math.max(0, window.innerHeight - rect.height);
-      const centerX = browserCenterX ?? rect.left + rect.width / 2;
-      container.style.left = `${Math.min(Math.max(0, centerX - rect.width / 2), Math.max(0, window.innerWidth - rect.width))}px`;
+      const activeAnchor = widthDragState?.activated
+        ? { anchorRight: widthDragState.edge === 'left', browserAnchorLeft: widthDragState.browserAnchorLeft, browserAnchorRight: widthDragState.browserAnchorRight }
+        : finishingWidthDrag;
+      let nextLeft: number;
+      if (activeAnchor) {
+        const desiredLeft = activeAnchor.anchorRight
+          ? activeAnchor.browserAnchorRight - rect.width
+          : activeAnchor.browserAnchorLeft;
+        nextLeft = Math.min(Math.max(0, desiredLeft), Math.max(0, window.innerWidth - rect.width));
+      } else {
+        const centerX = browserCenterX ?? rect.left + rect.width / 2;
+        nextLeft = Math.min(Math.max(0, centerX - rect.width / 2), Math.max(0, window.innerWidth - rect.width));
+      }
+      container.style.left = `${nextLeft}px`;
       container.style.top = `${Math.min(Math.max(0, rect.top), maxTop)}px`;
     };
     new ResizeObserver(keepContainerInViewport).observe(container);
@@ -273,7 +312,7 @@ export function createOverlayWindowController(dependencies: OverlayWindowDepende
   }
 
   async function moveToCursorMonitor(reset = false) {
-    if (dependencies.isPinned?.()) return false;
+    if (dependencies.isPinned?.() || widthDragState !== null) return false;
     const invoke = dependencies.getInvoke();
     if (!invoke) {
       if (!reset) return false;
@@ -415,10 +454,10 @@ export function createOverlayWindowController(dependencies: OverlayWindowDepende
   }
 
   dragHandle.addEventListener('mousedown', async event => {
-    if (event.button !== 0 || nativeDragInProgress) return;
+    if (event.button !== 0 || nativeDragInProgress || widthDragState !== null) return;
     if (event.target && event.target instanceof Element && !event.target.closest('.overlay-header')) return;
-    // Text remains selectable; dragging is reserved for the icon and empty header space.
-    if (event.target && event.target instanceof Element && event.target.closest('.overlay-title, .overlay-step-title, .overlay-step-body, .overlay-step-error, .overlay-step-controls, button, input, select, textarea')) return;
+    // Content and errors remain selectable; status titles, speech timer, and empty header space drag the overlay.
+    if (event.target && event.target instanceof Element && event.target.closest('.overlay-step-body, .overlay-step-error, .speech-rate-stepper, .overlay-width-resize-handle, .overlay-text-resize-handle, button, input, select, textarea')) return;
     const invoke = dependencies.getInvoke();
     if (nativeWindow && invoke) {
       nativeDragInProgress = true;
@@ -479,10 +518,198 @@ export function createOverlayWindowController(dependencies: OverlayWindowDepende
     window.addEventListener('mouseup', onMouseUp);
   }
 
+  function widthToPercent(width: number, monitorWidth: number): number {
+    return Math.max(1, Math.min(100, Math.round((width / Math.max(1, monitorWidth)) * 1000) / 10));
+  }
+
+  function beginWidthResize(edge: 'left' | 'right', pointer: { clientX: number; screenX?: number }): OverlayWidthDragSession | null {
+    if (widthPreviewActive || nativeDragInProgress || widthDragState !== null || finishingWidthDrag !== null) return null;
+    const rect = container.getBoundingClientRect();
+    const startWidth = rect.width > 0 ? rect.width : 260;
+    const scale = cachedMonitorWorkArea?.scale ?? 1;
+    const areaWidth = nativeWindow && cachedMonitorWorkArea
+      ? cachedMonitorWorkArea.width / scale
+      : (nativeWindow ? window.screen.width : window.innerWidth);
+    const areaLeft = nativeWindow && cachedMonitorWorkArea ? cachedMonitorWorkArea.left / scale : 0;
+    const areaRight = areaLeft + areaWidth;
+    const monitorWidth = Math.max(1, nativeWindow ? (cachedMonitorWidth || window.screen.width) : window.innerWidth);
+    const availableWidth = Math.max(1, areaWidth);
+    const minWidth = Math.min(startWidth, Math.min(availableWidth, Math.max(160, Math.ceil(monitorWidth * 0.1))));
+    const browserAnchorLeft = rect.left;
+    const browserAnchorRight = rect.left + startWidth;
+    const initialMaxWidth = nativeWindow
+      ? Math.max(minWidth, availableWidth)
+      : Math.max(minWidth, Math.min(availableWidth, edge === 'right' ? areaRight - browserAnchorLeft : browserAnchorRight - areaLeft));
+
+    const state: WidthDragState = {
+      edge,
+      startClientX: pointer.clientX,
+      startScreenX: pointer.screenX ?? 0,
+      useScreenX: !!nativeWindow && typeof pointer.screenX === 'number' && pointer.screenX !== 0,
+      startWidth,
+      monitorWidth,
+      availableWidth,
+      minWidth,
+      maxWidth: initialMaxWidth,
+      browserAnchorLeft,
+      browserAnchorRight,
+      activated: false,
+      lastPercent: widthToPercent(startWidth, monitorWidth),
+    };
+    widthDragState = state;
+
+    if (nativeWindow) {
+      const targetWindow = nativeWindow;
+      void (async () => {
+        try {
+          const [{ currentMonitor }, position, size] = await Promise.all([
+            import('@tauri-apps/api/window'),
+            targetWindow.outerPosition(),
+            targetWindow.outerSize(),
+          ]);
+          const monitor = await currentMonitor();
+          if (widthDragState !== state) return;
+          if (monitor && monitor.scaleFactor > 0) {
+            cachedMonitorWidth = monitor.size.width / monitor.scaleFactor;
+            cachedMonitorWorkArea = {
+              left: monitor.workArea.position.x,
+              width: monitor.workArea.size.width,
+              scale: monitor.scaleFactor,
+            };
+            state.monitorWidth = Math.max(1, cachedMonitorWidth);
+            state.availableWidth = Math.max(1, monitor.workArea.size.width / monitor.scaleFactor);
+          }
+          const activeScale = cachedMonitorWorkArea?.scale ?? 1;
+          const activeAreaLeft = cachedMonitorWorkArea ? cachedMonitorWorkArea.left / activeScale : 0;
+          const activeAreaRight = activeAreaLeft + state.availableWidth;
+          const winLeft = position.x / activeScale;
+          const winRight = (position.x + size.width) / activeScale;
+          state.minWidth = Math.min(state.startWidth, Math.min(state.availableWidth, Math.max(160, Math.ceil(state.monitorWidth * 0.1))));
+          state.maxWidth = Math.max(
+            state.minWidth,
+            Math.min(state.availableWidth, state.edge === 'right' ? activeAreaRight - winLeft : winRight - activeAreaLeft),
+          );
+        } catch (error) {
+          console.warn('Не удалось уточнить границы монитора при изменении ширины оверлея:', error);
+        }
+      })();
+    }
+
+    const cleanupVisual = () => {
+      container.classList.remove('overlay-width-resizing');
+      container.style.removeProperty('--overlay-drag-width');
+    };
+
+    return {
+      move(nextPointer) {
+        if (widthDragState !== state) return null;
+        if (nativeWindow && !state.useScreenX && typeof nextPointer.screenX === 'number'
+          && (nextPointer.screenX !== 0 || state.startScreenX !== 0)) {
+          state.useScreenX = true;
+        }
+        const deltaX = state.useScreenX
+          ? (nextPointer.screenX ?? nextPointer.clientX) - state.startScreenX
+          : nextPointer.clientX - state.startClientX;
+        const signedDelta = state.edge === 'right' ? deltaX : -deltaX;
+        if (!state.activated) {
+          if (Math.abs(signedDelta) < 2) return null;
+          state.activated = true;
+          container.classList.add('overlay-width-resizing');
+          syncMonitorTracking();
+        }
+        const targetWidth = Math.round(Math.max(state.minWidth, Math.min(state.maxWidth, state.startWidth + signedDelta)));
+        const percent = widthToPercent(targetWidth, state.monitorWidth);
+        state.lastPercent = percent;
+        container.style.setProperty('--overlay-drag-width', `${targetWidth}px`);
+        container.style.setProperty('--overlay-max-width', `${targetWidth}px`);
+        if (!nativeWindow) {
+          const desiredLeft = state.edge === 'left'
+            ? state.browserAnchorRight - targetWidth
+            : state.browserAnchorLeft;
+          const clampedLeft = Math.min(Math.max(0, desiredLeft), Math.max(0, window.innerWidth - targetWidth));
+          container.style.left = `${clampedLeft}px`;
+          browserCenterX = clampedLeft + targetWidth / 2;
+        }
+        return percent;
+      },
+      async finish() {
+        if (widthDragState !== state) return null;
+        widthDragState = null;
+        if (!state.activated) {
+          cleanupVisual();
+          return null;
+        }
+        const finalPercent = state.lastPercent;
+        config().overlayMaxWidthPercent = finalPercent;
+        saveOverlayMaxWidthPercent(finalPercent);
+        finishingWidthDrag = {
+          anchorRight: state.edge === 'left',
+          browserAnchorLeft: state.browserAnchorLeft,
+          browserAnchorRight: state.browserAnchorRight,
+        };
+        cleanupVisual();
+        try {
+          await updateMaxWidth();
+          await dependencies.settleResize?.();
+          if (!nativeWindow) {
+            const updatedRect = container.getBoundingClientRect();
+            const desiredLeft = state.edge === 'left'
+              ? state.browserAnchorRight - updatedRect.width
+              : state.browserAnchorLeft;
+            const clampedLeft = Math.min(Math.max(0, desiredLeft), Math.max(0, window.innerWidth - updatedRect.width));
+            container.style.left = `${clampedLeft}px`;
+            browserCenterX = clampedLeft + updatedRect.width / 2;
+            const saved = { x: clampedLeft, y: updatedRect.top, centerX: browserCenterX };
+            config().position = saved;
+            saveOverlayPosition(saved);
+          } else {
+            await keepWithinMonitor();
+            const invoke = dependencies.getInvoke();
+            if (invoke) {
+              try {
+                await invokeCommand(invoke, 'remember_overlay_position');
+              } catch (error) {
+                console.warn('Не удалось запомнить позицию оверлея после изменения ширины:', error);
+              }
+            }
+            await persistNativePosition();
+          }
+        } finally {
+          finishingWidthDrag = null;
+          syncMonitorTracking();
+        }
+        return finalPercent;
+      },
+      async cancel() {
+        if (widthDragState !== state) return;
+        const wasActivated = state.activated;
+        widthDragState = null;
+        cleanupVisual();
+        if (wasActivated) {
+          finishingWidthDrag = {
+            anchorRight: state.edge === 'left',
+            browserAnchorLeft: state.browserAnchorLeft,
+            browserAnchorRight: state.browserAnchorRight,
+          };
+          try {
+            await updateMaxWidth();
+            await dependencies.settleResize?.();
+            await keepWithinMonitor();
+          } finally {
+            finishingWidthDrag = null;
+          }
+        }
+        syncMonitorTracking();
+      },
+    };
+  }
+
   return {
     get window() { return nativeWindow; },
     get previewActive() { return widthPreviewActive; },
-    get preserveCenterOnResize() { return true; },
+    get preserveCenterOnResize() { return !widthDragState?.activated && finishingWidthDrag === null; },
+    get anchorRightOnResize() { return (widthDragState?.activated ? widthDragState.edge === 'left' : false) || (finishingWidthDrag?.anchorRight ?? false); },
+    beginWidthResize,
     initialize,
     restoreSavedPosition,
     initializeBrowser,

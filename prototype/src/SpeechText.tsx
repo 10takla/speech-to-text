@@ -119,6 +119,8 @@ export function SpeechTextView({ body, audio, marks, loading = false, done = !au
   const listening = !!audio && (!audio.paused || playing > 0);
   const box = useRef<HTMLDivElement>(null);
   const text = useRef<HTMLSpanElement>(null);
+  const [selecting, setSelecting] = useState(false);
+  const selectingRef = useRef(false);
   const words = useMemo(() => locate(body, marks, 'WordBoundary'), [body, marks]);
   const sentences = useMemo(() => locate(body, marks, 'SentenceBoundary'), [body, marks]);
   const rangeOf = useCallback((start: number, end: number) => {
@@ -141,6 +143,48 @@ export function SpeechTextView({ body, audio, marks, loading = false, done = !au
   }, [current, words, rangeOf, owner]);
   useEffect(() => () => setHighlight('speech-hover', null, owner), [owner]);
 
+  // Keep playback tracks transparent to the pointer while dragging a text selection,
+  // so crossing a track never switches the cursor or resets the selection.
+  useEffect(() => {
+    const element = box.current;
+    const scope = element?.closest('.overlay-step-body, .history-speech-text') ?? element;
+    if (!element || !scope) return;
+    const stop = () => {
+      if (!selectingRef.current) return;
+      selectingRef.current = false;
+      element.classList.remove('speech-text--selecting');
+      setSelecting(false);
+    };
+    const start = (event: Event) => {
+      const pointer = event as PointerEvent;
+      if (pointer.button !== 0) return;
+      const target = pointer.target as Element | null;
+      if (target?.closest('.speech-bar, .overlay-text-resize-handle')) return;
+      selectingRef.current = true;
+      element.classList.add('speech-text--selecting');
+      setSelecting(true);
+      setHighlight('speech-hover', null, owner);
+    };
+    const checkButtons = (event: Event) => {
+      if (selectingRef.current && ((event as PointerEvent).buttons & 1) === 0) stop();
+    };
+    scope.addEventListener('pointerdown', start, true);
+    window.addEventListener('pointermove', checkButtons, true);
+    window.addEventListener('pointerup', stop, true);
+    window.addEventListener('mouseup', stop, true);
+    window.addEventListener('pointercancel', stop, true);
+    window.addEventListener('blur', stop);
+    return () => {
+      scope.removeEventListener('pointerdown', start, true);
+      window.removeEventListener('pointermove', checkButtons, true);
+      window.removeEventListener('pointerup', stop, true);
+      window.removeEventListener('mouseup', stop, true);
+      window.removeEventListener('pointercancel', stop, true);
+      window.removeEventListener('blur', stop);
+      stop();
+    };
+  }, [owner]);
+
   // A new speech follows the voice again.
   useEffect(() => { if (!marks.length) delete scrollFrame(box.current)?.dataset.userScrolled; }, [marks.length]);
   // Keeps the spoken word in view of the (height-limited) text, unless the user has scrolled it.
@@ -161,9 +205,16 @@ export function SpeechTextView({ body, audio, marks, loading = false, done = !au
   const fills = sentences.map(sentence => sentenceFill(sentence, words, time));
   const sentenceAt = sentences.find(sentence => sentence.from <= time && time < sentence.to);
   const last = lines[sentences.length - 1]?.at(-1);
-  return <div ref={box} className="speech-text">
+  return <div ref={box} className={`speech-text${audio ? ' speech-text--seekable' : ''}${selecting ? ' speech-text--selecting' : ''}`}>
     <span ref={text}
-      onMouseMove={audio ? event => { const word = wordAt(event); setHighlight('speech-hover', word ? rangeOf(word.start, word.end) : null, owner); } : undefined}
+      onMouseMove={audio ? event => {
+        if (selectingRef.current || (event.buttons & 1) !== 0) {
+          setHighlight('speech-hover', null, owner);
+          return;
+        }
+        const word = wordAt(event);
+        setHighlight('speech-hover', word ? rangeOf(word.start, word.end) : null, owner);
+      } : undefined}
       onMouseLeave={() => setHighlight('speech-hover', null, owner)}
       onClick={audio ? event => { const word = wordAt(event); if (word && window.getSelection()?.isCollapsed !== false) onSeek?.(word.from); } : undefined}>{body}</span>
     <div className="speech-bars" aria-hidden="true">

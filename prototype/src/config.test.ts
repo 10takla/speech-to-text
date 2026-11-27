@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { defaultSettings, loadSettings, normalizeSettings, parseSettingsJson, saveSettings, saveOverlayPosition, saveSettingsPreservingOverlayPosition, SETTINGS_STORAGE_KEY } from './config';
+import { defaultSettings, loadSettings, normalizeSettings, parseSettingsJson, saveSettings, saveOverlayMaxWidthPercent, saveOverlayPosition, saveSettingsPreservingOverlayPosition, SETTINGS_STORAGE_KEY } from './config';
 import { normalizeSpeechProviders } from './speech-provider-settings';
 import { normalizeGoogleCloudSettings } from './google-cloud/settings';
 import { normalizeGeminiTranscriptionSettings } from './gemini-transcription/settings';
@@ -201,6 +201,21 @@ describe('settings parsing', () => {
     expect(loadSettings()).toMatchObject({
       position: { x: 200, y: 100, centerX: 400 }, overlayMaxWidthPercent: 80,
     });
+  });
+
+  it('persists overlayMaxWidthPercent while preserving saved overlay position and clamping bounds', () => {
+    const initial = defaultSettings();
+    initial.position = { x: 320, y: 140, centerX: 450 };
+    saveSettings(initial);
+    saveOverlayMaxWidthPercent(63.44);
+    expect(loadSettings()).toMatchObject({
+      position: { x: 320, y: 140, centerX: 450 },
+      overlayMaxWidthPercent: 63.4,
+    });
+    saveOverlayMaxWidthPercent(150);
+    expect(loadSettings().overlayMaxWidthPercent).toBe(100);
+    saveOverlayMaxWidthPercent(-10);
+    expect(loadSettings().overlayMaxWidthPercent).toBe(0);
   });
 
   it('migrates legacy hotkeys and fills missing settings with defaults', () => {

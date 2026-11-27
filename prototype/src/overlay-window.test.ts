@@ -316,4 +316,136 @@ describe('overlay position persistence', () => {
     expect(loadSettings().position).toEqual({ x: 500, y: 200, centerX: 700 });
     expect(invoke).toHaveBeenCalledWith('remember_overlay_position', undefined);
   });
+
+  it('anchors the opposite edge during direct left/right edge width drags and ignores tiny clicks', async () => {
+    Object.assign(window, { innerWidth: 1200, innerHeight: 800 });
+    const container = element();
+    const geometry = { left: 400, top: 200, width: 300, height: 100 };
+    container.getBoundingClientRect = () => geometry as DOMRect;
+    const settings = defaultSettings();
+    settings.overlayMaxWidthPercent = 25;
+    saveSettings(settings);
+
+    const controller = createOverlayWindowController({
+      container, dragHandle: element(), skeletonPreview: element(),
+      getConfig: () => settings, getState: () => 'recording', getInvoke: () => null,
+    });
+
+    // Tiny move (<2px) does not activate or save
+    const noopDrag = controller.beginWidthResize('right', { clientX: 700 });
+    expect(noopDrag).not.toBeNull();
+    expect(noopDrag!.move({ clientX: 701 })).toBeNull();
+    expect(await noopDrag!.finish()).toBeNull();
+    expect(settings.overlayMaxWidthPercent).toBe(25);
+    expect(controller.preserveCenterOnResize).toBe(true);
+    expect(controller.anchorRightOnResize).toBe(false);
+
+    // Dragging right edge wider anchors the left edge (x = 400)
+    const rightDrag = controller.beginWidthResize('right', { clientX: 700 })!;
+    const percentRight = rightDrag.move({ clientX: 820 });
+    expect(percentRight).toBe(35);
+    expect(controller.preserveCenterOnResize).toBe(false);
+    expect(controller.anchorRightOnResize).toBe(false);
+    expect(container.classList.contains('overlay-width-resizing')).toBe(true);
+    expect(container.style.getPropertyValue('--overlay-drag-width')).toBe('420px');
+    expect(container.style.left).toBe('400px');
+    geometry.width = 420;
+    await rightDrag.finish();
+    expect(container.classList.contains('overlay-width-resizing')).toBe(false);
+    expect(settings.overlayMaxWidthPercent).toBe(35);
+    expect(loadSettings().overlayMaxWidthPercent).toBe(35);
+    expect(settings.position).toEqual({ x: 400, y: 200, centerX: 610 });
+
+    // Dragging left edge wider anchors the right edge (x + width = 820)
+    geometry.left = 400;
+    geometry.width = 420;
+    const leftDrag = controller.beginWidthResize('left', { clientX: 400 })!;
+    const percentLeft = leftDrag.move({ clientX: 340 });
+    expect(percentLeft).toBe(40);
+    expect(controller.preserveCenterOnResize).toBe(false);
+    expect(controller.anchorRightOnResize).toBe(true);
+    expect(container.style.getPropertyValue('--overlay-drag-width')).toBe('480px');
+    expect(container.style.left).toBe('340px');
+    geometry.width = 480;
+    await leftDrag.finish();
+    expect(settings.overlayMaxWidthPercent).toBe(40);
+    expect(container.style.left).toBe('340px');
+    expect(controller.preserveCenterOnResize).toBe(true);
+    expect(controller.anchorRightOnResize).toBe(false);
+  });
+
+  it('cancels an active width drag without saving the new percent', async () => {
+    Object.assign(window, { innerWidth: 1000, innerHeight: 800 });
+    const container = element();
+    container.getBoundingClientRect = () => ({ left: 300, top: 100, width: 300, height: 80 }) as DOMRect;
+    const settings = defaultSettings();
+    settings.overlayMaxWidthPercent = 30;
+    saveSettings(settings);
+    const controller = createOverlayWindowController({
+      container, dragHandle: element(), skeletonPreview: element(),
+      getConfig: () => settings, getState: () => 'recording', getInvoke: () => null,
+    });
+    const drag = controller.beginWidthResize('right', { clientX: 600 })!;
+    expect(drag.move({ clientX: 700 })).toBe(40);
+    await drag.cancel();
+    expect(settings.overlayMaxWidthPercent).toBe(30);
+    expect(loadSettings().overlayMaxWidthPercent).toBe(30);
+    expect(container.classList.contains('overlay-width-resizing')).toBe(false);
+    expect(container.style.getPropertyValue('--overlay-drag-width')).toBe('');
+  });
+
+  it('allows dragging from status titles while keeping step errors and bodies non-draggable', async () => {
+    class FakeElement {}
+    vi.stubGlobal('Element', FakeElement);
+    const settings = defaultSettings();
+    const container = element();
+    const dragHandle = element();
+    const invoke = vi.fn(async (command: string) => command === 'is_overlay_dragging' ? false : undefined);
+    const native = {
+      outerPosition: async () => ({ x: 100, y: 100 }),
+      outerSize: async () => ({ width: 260, height: 54 }),
+      setPosition: vi.fn(),
+      onResized: vi.fn(),
+      onMoved: vi.fn(),
+    };
+    const controller = createOverlayWindowController({
+      container, dragHandle, skeletonPreview: element(),
+      getConfig: () => settings, getState: () => 'recording',
+      getInvoke: () => invoke as unknown as typeof import('@tauri-apps/api/core').invoke,
+    });
+    await controller.initialize(native as unknown as TauriWindow);
+
+    const mouseDown = vi.mocked(dragHandle.addEventListener).mock.calls[0][1] as unknown as
+      (event: { button: number; target?: unknown }) => Promise<void>;
+
+    const headerTarget = (selectorMatch: string[]) => {
+      const node = new FakeElement() as unknown as Element;
+      (node as unknown as { closest: (s: string) => unknown }).closest = (selector: string) => {
+        const list = selector.split(',').map(part => part.trim());
+        return list.some(item => selectorMatch.includes(item)) ? node : null;
+      };
+      return node;
+    };
+
+    await mouseDown({ button: 0, target: headerTarget(['.overlay-header', '.overlay-title']) });
+    expect(invoke).toHaveBeenCalledWith('start_overlay_dragging', undefined);
+
+    invoke.mockClear();
+    await mouseDown({ button: 0, target: headerTarget(['.overlay-header', '.overlay-step-title']) });
+    expect(invoke).toHaveBeenCalledWith('start_overlay_dragging', undefined);
+
+    invoke.mockClear();
+    await mouseDown({ button: 0, target: headerTarget(['.overlay-header', '.speech-time']) });
+    expect(invoke).toHaveBeenCalledWith('start_overlay_dragging', undefined);
+
+    invoke.mockClear();
+    await mouseDown({ button: 0, target: headerTarget(['.overlay-header', '.speech-rate-stepper']) });
+    expect(invoke).not.toHaveBeenCalled();
+
+    await mouseDown({ button: 0, target: headerTarget(['.overlay-header', '.overlay-step-error']) });
+    expect(invoke).not.toHaveBeenCalled();
+
+    await mouseDown({ button: 0, target: headerTarget(['.overlay-header', '.overlay-step-body']) });
+    expect(invoke).not.toHaveBeenCalled();
+  });
 });

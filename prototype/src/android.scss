@@ -73,5 +73,6 @@ body.android-app {
   .android-record-controls p { width: 100%; color: #f87171; overflow-wrap: anywhere; }
   #overlay-container { position: static !important; transform: none !important; width: 100%; }
   #overlay-container .overlay-content { width: 100%; max-width: 100%; }
+  .overlay-width-resize-handle { display: none; }
   .overlay-content-hidden .overlay-content { display: none; }
 }

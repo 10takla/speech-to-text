@@ -116,7 +116,13 @@ pub fn resize_control_panel_to_content(app: AppHandle, width: f64, height: f64, 
 }
 
 #[tauri::command]
-pub fn resize_overlay_to_content(app: AppHandle, width: f64, height: f64, keep_center: Option<bool>) -> Result<(), String> {
+pub fn resize_overlay_to_content(
+    app: AppHandle,
+    width: f64,
+    height: f64,
+    keep_center: Option<bool>,
+    anchor_right: Option<bool>,
+) -> Result<(), String> {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return Err("Некорректный размер оверлея".into());
     }
@@ -124,10 +130,12 @@ pub fn resize_overlay_to_content(app: AppHandle, width: f64, height: f64, keep_c
         .ok_or_else(|| "Overlay window not found".to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let monitor = window.current_monitor().map_err(|e| e.to_string())?;
-    let anchor_center_x = if keep_center.unwrap_or(false) {
+    let anchor_right_flag = anchor_right.unwrap_or(false);
+    let keep_center_flag = keep_center.unwrap_or(false);
+    let old_bounds = if anchor_right_flag || keep_center_flag {
         let old_position = window.outer_position().map_err(|e| e.to_string())?;
         let old_size = window.outer_size().map_err(|e| e.to_string())?;
-        Some(old_position.x as i64 + old_size.width as i64 / 2)
+        Some((old_position.x, old_size.width))
     } else {
         None
     };
@@ -136,14 +144,14 @@ pub fn resize_overlay_to_content(app: AppHandle, width: f64, height: f64, keep_c
         (width.min(area.size.width as f64 / scale), height.min(area.size.height as f64 / scale))
     } else { (width, height) };
     // set_size uses SWP_ASYNCWINDOWPOS on Windows, so outer_size() right after
-    // it can still report the previous size; compute centering from the target.
+    // it can still report the previous size; compute anchoring from the target.
     let target_size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
     window.set_size(tauri::LogicalSize::new(width, height)).map_err(|e| e.to_string())?;
     if let Some(monitor) = monitor {
         let area = monitor.work_area();
         let position = window.outer_position().map_err(|e| e.to_string())?;
-        let target_x = anchor_center_x
-            .map(|center| (center - target_size.width as i64 / 2) as i32)
+        let target_x = old_bounds
+            .map(|(old_x, old_width)| horizontal_resize_target_x(old_x, old_width, target_size.width, keep_center_flag, anchor_right_flag))
             .unwrap_or(position.x);
         let max_x = (area.position.x + area.size.width as i32 - target_size.width as i32).max(area.position.x);
         let max_y = (area.position.y + area.size.height as i32 - target_size.height as i32).max(area.position.y);
@@ -152,6 +160,22 @@ pub fn resize_overlay_to_content(app: AppHandle, width: f64, height: f64, keep_c
         if next != position { window.set_position(next).map_err(|e| e.to_string())?; }
     }
     Ok(())
+}
+
+fn horizontal_resize_target_x(
+    old_x: i32,
+    old_width: u32,
+    target_width: u32,
+    keep_center: bool,
+    anchor_right: bool,
+) -> i32 {
+    if anchor_right {
+        (old_x as i64 + old_width as i64 - target_width as i64) as i32
+    } else if keep_center {
+        (old_x as i64 + old_width as i64 / 2 - target_width as i64 / 2) as i32
+    } else {
+        old_x
+    }
 }
 
 #[tauri::command]
@@ -476,5 +500,13 @@ mod tests {
             assert!(y >= 40 && y + size.height as i32 <= 720);
             assert_eq!(position_for_anchor(anchor, &source, &size), (1400, 840));
         }
+    }
+
+    #[test]
+    fn horizontal_resize_target_x_supports_left_center_and_right_anchoring() {
+        assert_eq!(horizontal_resize_target_x(700, 520, 720, false, false), 700);
+        assert_eq!(horizontal_resize_target_x(700, 520, 720, true, false), 600);
+        assert_eq!(horizontal_resize_target_x(700, 520, 720, false, true), 500);
+        assert_eq!(horizontal_resize_target_x(700, 520, 320, false, true), 900);
     }
 }

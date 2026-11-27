@@ -20,7 +20,7 @@ html:has(body.bubble-window), body.bubble-window {
   .overlay-content { border: 0; border-radius: 0; }
   .overlay-content-hidden .overlay-content { display: none; }
   .overlay-header, .status-indicator { display: contents; }
-  .indicator-dot, .overlay-title { display: none; }
+  .indicator-dot, .overlay-title, .overlay-width-resize-handle { display: none; }
   .overlay-body { display: contents; }
   .overlay-stage.editing .overlay-body { padding: 0; }
   .transcription-preview {

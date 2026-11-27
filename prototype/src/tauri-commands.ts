@@ -36,7 +36,7 @@ type CommandContract = {
   show_overlay: { args: undefined; result: void };
   hide_overlay: { args: undefined; result: boolean };
   set_overlay_pinned: { args: { pinned: boolean }; result: void };
-  resize_overlay_to_content: { args: { width: number; height: number; keepCenter: boolean }; result: void };
+  resize_overlay_to_content: { args: { width: number; height: number; keepCenter: boolean; anchorRight?: boolean }; result: void };
   resize_control_panel_to_content: { args: { width: number; height: number; keepCenter: boolean }; result: void };
   start_overlay_dragging: { args: undefined; result: void };
   is_overlay_dragging: { args: undefined; result: boolean };

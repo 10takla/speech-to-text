@@ -83,11 +83,15 @@ it('limits a previously oversized block to the natural text height', () => {
   expect(body.style.height).toBe('80px');
 });
 
-it('offers keyboard height adjustment without changing other text steps', () => {
+it('offers keyboard height adjustment on every text step including non-speech steps', () => {
   const { body, handle } = mount();
   expect(handle).not.toBeNull();
   act(() => handle!.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' })));
   expect(body.style.height).toBe('156px');
-  mount(false);
-  expect(host.querySelector('[role="separator"]')).toBeNull();
+  const plain = mount(false);
+  expect(plain.handle).not.toBeNull();
+  pointer(plain.handle!, 'pointerdown', 100);
+  pointer(plain.handle!, 'pointermove', 150);
+  expect(plain.body.style.height).toBe('190px');
+  pointer(plain.handle!, 'pointerup', 150);
 });

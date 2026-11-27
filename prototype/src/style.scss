@@ -43,6 +43,32 @@ body {
   user-select: none;
 }
 
+@mixin compact-dark-scrollbar {
+  &::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  &::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  &::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.35);
+    border-radius: 999px;
+
+    &:hover {
+      background: rgba(148, 163, 184, 0.6);
+    }
+  }
+}
+
 #overlay-runs {
   display: flex;
   flex-direction: column;
@@ -51,6 +77,7 @@ body {
   max-height: var(--overlay-max-height, 100vh);
   overflow-y: auto;
   overflow-x: hidden;
+  @include compact-dark-scrollbar;
 }
 
 .overlay-run {
@@ -60,9 +87,9 @@ body {
 
 .overlay-run.overlay-content-hidden { display: none; }
 .overlay-run.editing .overlay-content { width: 100%; }
-.overlay-run.editing .overlay-body { padding: 6px; }
 
 .overlay-content {
+  --overlay-pad-x: 8px;
   width: max-content;
   max-width: var(--overlay-max-width, 50vw);
   height: auto;
@@ -97,9 +124,25 @@ body {
     user-select: text;
     -webkit-user-select: text;
   }
+
+  .overlay-title,
+  .overlay-step-title,
+  .overlay-step-waiting,
+  .overlay-step-icon,
+  .overlay-step-controls,
+  .overlay-step-controls * {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .overlay-title,
+  .overlay-step-title,
+  .overlay-step-waiting,
+  .overlay-step-icon {
+    cursor: inherit;
+  }
 }
 
-.overlay-title, .overlay-step-title { cursor: text; }
 .overlay-state-icon { cursor: inherit; }
 
 .segment-painting, .segment-painting * {
@@ -129,8 +172,12 @@ body {
   width: 100%;
 }
 
-.overlay-stage.editing .overlay-body {
-  padding: 6px;
+.overlay-stage.overlay-width-resizing {
+  .overlay-run,
+  .overlay-content {
+    width: var(--overlay-drag-width);
+    max-width: var(--overlay-drag-width);
+  }
 }
 
 .overlay-stage.overlay-content-hidden .overlay-content {
@@ -208,7 +255,7 @@ body {
 .overlay-header {
   position: relative;
   min-height: 28px;
-  padding: 0 8px;
+  padding: 0 var(--overlay-pad-x);
   background: rgba(255, 255, 255, 0.04);
   border-radius: inherit;
   display: flex;
@@ -239,6 +286,7 @@ body {
 
 .overlay-steps {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
@@ -259,18 +307,32 @@ body {
 }
 
 .overlay-step-header {
-  display: grid;
-  // The title spans are only as wide as their text: the rest of the row stays free for dragging.
-  grid-template-columns: 1em fit-content(100%);
-  justify-content: start;
-  align-items: start;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.overlay-step-heading {
+  display: inline-flex;
+  align-items: flex-start;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.overlay-step-body-row {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .overlay-step-body {
+  --step-body-pad-y: 3px;
+  position: relative;
   min-width: 0;
-  margin-inline-start: calc(1em + 6px);
-  padding-block: 3px;
+  padding: var(--step-body-pad-y) 2px;
   color: var(--text-main);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -279,27 +341,86 @@ body {
   // A long text (the whole selection being read aloud) must not cover the header,
   // the overlay is dragged by it: the text scrolls inside a limited height.
   max-height: 14em;
-  // The user stretches it in height only (OverlaySteps then raises the height limit). It is as wide
-  // as allowed and never reaches the right edge: the free strip stays part of the header,
-  // so the overlay can be grabbed beside the text.
-  resize: vertical;
+  // The user stretches it in height via the bottom handle (OverlayTextResizeHandle raises the limit).
   min-height: 2.2em;
-  width: calc(100% - 1em - 6px - 20px);
-  max-width: calc(100% - 1em - 6px - 20px);
   overflow-y: auto;
-  // Everything fits the width: there is never a horizontal scrollbar.
   overflow-x: hidden;
+  scrollbar-gutter: stable both-edges;
   overscroll-behavior: contain;
+  @include compact-dark-scrollbar;
 }
 
-.overlay-step-body--speech { resize: none; scrollbar-gutter: stable; }
+.overlay-width-resize-handle {
+  --edge-offset: calc(-1 * (var(--overlay-pad-x) + 1px));
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 9px;
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  z-index: 4;
+
+  &::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    width: 2px;
+    border-radius: 1px;
+    background: transparent;
+    transition: background-color 0.12s ease;
+  }
+
+  &:hover::after,
+  &.is-dragging::after {
+    background: rgba(96, 165, 250, 0.85);
+  }
+
+  &--left {
+    left: var(--edge-offset);
+    &::after { left: 1px; }
+  }
+
+  &--right {
+    right: var(--edge-offset);
+    &::after { right: 1px; }
+  }
+}
+
+.overlay-width-resize-badge {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid var(--accent);
+  color: var(--text-main);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 5;
+
+  .overlay-width-resize-handle--left & {
+    left: 12px;
+  }
+
+  .overlay-width-resize-handle--right & {
+    right: 12px;
+  }
+}
+
 .overlay-text-resize-handle {
   position: sticky;
-  bottom: -3px;
+  bottom: calc(-1 * var(--step-body-pad-y, 3px));
   display: block;
   width: 100%;
-  height: 10px;
-  margin-bottom: -3px;
+  height: 7px;
+  margin-bottom: calc(-1 * var(--step-body-pad-y, 3px));
   cursor: ns-resize;
   touch-action: none;
   user-select: none;
@@ -312,19 +433,22 @@ body {
 .overlay-content--steps {
   > .overlay-header { border-bottom: 0; border-radius: inherit; }
   > .overlay-body > .transcription-preview { display: none; }
-  > .overlay-body:not(:has(> :not(.hidden):not(.transcription-preview))) { display: none; }
+  > .overlay-body:not(:has(> :not(.hidden):not(.transcription-preview):not(.overlay-width-resize-handle))) { display: none; }
 }
 
 .overlay-content--step-errors > .overlay-body > .error-banner { display: none; }
-.overlay-content--step-errors > .overlay-body:not(:has(> :not(.hidden):not(.transcription-preview):not(.error-banner))) { display: none; }
+.overlay-content--step-errors > .overlay-body:not(:has(> :not(.hidden):not(.transcription-preview):not(.error-banner):not(.overlay-width-resize-handle))) { display: none; }
 
 .overlay-step-icon {
+  flex: 0 0 1em;
   display: grid;
   place-items: center;
+  align-self: flex-start;
   min-height: 1.4em;
 }
 
 .overlay-step-content {
+  flex: 0 1 auto;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -384,21 +508,22 @@ body {
 }
 
 /* Компактное тело оверлея */
-.overlay-content:not(.overlay-content--steps):has(.overlay-body > :not(.hidden)) > .overlay-header {
+.overlay-content:not(.overlay-content--steps):has(.overlay-body > :not(.hidden):not(.overlay-width-resize-handle)) > .overlay-header {
   border-bottom: 1px solid var(--border-color);
   border-radius: 10px 10px 0 0;
 }
 
 .overlay-body {
+  position: relative;
   flex: 1;
-  padding: 6px;
+  padding: 6px var(--overlay-pad-x);
   display: flex;
   flex-direction: column;
   gap: 5px;
   justify-content: space-between;
 }
 
-.overlay-body:not(:has(> :not(.hidden))) {
+.overlay-body:not(:has(> :not(.hidden):not(.overlay-width-resize-handle))) {
   display: none;
 }
 
@@ -478,6 +603,7 @@ body {
   font-size: 0.7rem;
   padding: 4px;
   border-radius: 4px;
+  cursor: text;
 }
 
 .mic-settings-button {
@@ -807,15 +933,19 @@ body {
   display: none !important;
 }
 
-// Controls of the streamed speech in the overlay.
+// Controls of the streamed speech in the overlay header.
 .overlay-step-controls {
+  flex: 0 0 auto;
   min-width: 0;
-  margin-inline-start: calc(1em + 6px);
-  cursor: default;
+  max-width: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: inherit;
   &:empty { display: none; }
+
+  .speech-controls {
+    margin-top: 0;
+  }
 }
-
-
-.overlay-step-body { position: relative; }
 
 

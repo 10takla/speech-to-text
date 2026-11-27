@@ -84,3 +84,25 @@ it('forces a resize when requested and recovers if the viewport stays smaller af
   expect(native.invoke).toHaveBeenCalledTimes(3);
   expect(native.invoke.mock.lastCall?.[1]?.height).toBe(100);
 });
+
+it('forwards anchorRight and keepCenter flags on resize', async () => {
+  let anchorRight = true;
+  let keepCenter = false;
+  const sizer = enableWindowAutoSizing('sized', {
+    nativeResizeCommand: 'resize_overlay_to_content',
+    resizeDelayMs: 16,
+    keepCenterOnResize: () => keepCenter,
+    anchorRightOnResize: () => anchorRight,
+  })!;
+  await sizer.resizeNow();
+  expect(native.invoke).toHaveBeenCalledWith('resize_overlay_to_content', {
+    width: 400, height: 100, keepCenter: false, anchorRight: true,
+  });
+  anchorRight = false;
+  keepCenter = true;
+  height = 140;
+  await sizer.resizeNow();
+  expect(native.invoke).toHaveBeenCalledWith('resize_overlay_to_content', {
+    width: 400, height: 140, keepCenter: true,
+  });
+});
