@@ -6,6 +6,7 @@ import { isUserPaused } from './speech-playback-control';
 
 export interface SystemSpeechVoice { id: string; name: string; language: string; networkRequired?: boolean }
 export interface SystemSpeechCapabilities { voices: SystemSpeechVoice[]; defaultVoiceId: string }
+export interface SpeechTimingContext { id: number; provider: string; mode: 'stream' | 'buffered'; startedAt: number }
 
 export async function getSystemSpeechCapabilities(): Promise<SystemSpeechCapabilities> {
   if (isAndroid) return androidCall<SystemSpeechCapabilities>('speechCapabilities');
@@ -40,24 +41,39 @@ export async function synthesizeSystemSpeech(text: string, signal?: AbortSignal,
   return audio;
 }
 
-export async function playSpeechAudio(blob: Blob, signal?: AbortSignal, options?: SystemSpeechSettings): Promise<void> {
+export async function playSpeechAudio(blob: Blob, signal?: AbortSignal, options?: SystemSpeechSettings, timing?: SpeechTimingContext): Promise<void> {
   signal?.throwIfAborted();
   const url = URL.createObjectURL(blob);
-  try { await playAudioElement(new Audio(url), signal, normalizeSpeechSettings(options).volume); } finally { URL.revokeObjectURL(url); }
+  try { await playAudioElement(new Audio(url), signal, normalizeSpeechSettings(options).volume, timing); } finally { URL.revokeObjectURL(url); }
 }
 
 // Plays until the end; pauses while a recording runs. The caller owns the source.
-export async function playAudioElement(audio: HTMLAudioElement, signal?: AbortSignal, volume = 1): Promise<void> {
+export async function playAudioElement(audio: HTMLAudioElement, signal?: AbortSignal, volume = 1, timing?: SpeechTimingContext): Promise<void> {
   signal?.throwIfAborted();
   audio.volume = volume;
+  const playRequestedAt = performance.now();
+  let playbackLogged = false;
   let removeAbortListener = () => {};
   let stopObservingRecording = () => {};
   try {
     await new Promise<void>((resolve, reject) => {
+      const onPlaying = () => {
+        if (playbackLogged) return;
+        playbackLogged = true;
+        console.info('[speech-timing] playback-start', {
+          ...(timing ? { id: timing.id, provider: timing.provider, mode: timing.mode } : {}),
+          startMs: Math.round(performance.now() - (timing?.startedAt ?? playRequestedAt)),
+          playWaitMs: Math.round(performance.now() - playRequestedAt),
+        });
+      };
       const abort = () => { audio.pause(); reject(new DOMException('Озвучка отменена', 'AbortError')); };
-      const cleanup = () => signal?.removeEventListener('abort', abort);
+      const cleanup = () => {
+        signal?.removeEventListener('abort', abort);
+        audio.removeEventListener?.('playing', onPlaying);
+      };
       removeAbortListener = cleanup;
       signal?.addEventListener('abort', abort, { once: true });
+      audio.addEventListener?.('playing', onPlaying, { once: true });
       audio.onended = () => { cleanup(); resolve(); };
       audio.onerror = () => { cleanup(); reject(new Error('Не удалось воспроизвести озвучку.')); };
       stopObservingRecording = observeRecordingResource(recording => {

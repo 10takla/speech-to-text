@@ -1,5 +1,5 @@
 import { observeRecordingResource } from './parallel-runs/runtime';
-import { playAudioElement } from './system-speech';
+import { playAudioElement, type SpeechTimingContext } from './system-speech';
 import { addSpeechMark, applySavedSpeechRate, clearActiveSpeech, finishSpeechLoading, isOtherSpeechPlaying, resetSpeechMarks, setActiveSpeech, type SpeechMark, type SpeechScope } from './speech-playback-control';
 
 // Plays speech while it streams in: MP3 (Edge, ElevenLabs) through MediaSource,
@@ -15,7 +15,7 @@ export const canStreamMp3 = () => typeof MediaSource !== 'undefined' && MediaSou
 
 interface Player { push(chunk: Uint8Array): void; end(): Promise<void>; stop(): void }
 
-function mp3Player(volume: number, signal?: AbortSignal, scope?: SpeechScope): Player {
+function mp3Player(volume: number, signal?: AbortSignal, scope?: SpeechScope, timing?: SpeechTimingContext): Player {
   const source = new MediaSource();
   const url = URL.createObjectURL(source);
   const stop = new AbortController();
@@ -53,7 +53,7 @@ function mp3Player(volume: number, signal?: AbortSignal, scope?: SpeechScope): P
         setActiveSpeech(audio, cleanup, scope);
         // Another speech is playing: this one waits ready and starts when the user plays it.
         if (isOtherSpeechPlaying(scope)) audio.dataset.userPaused = 'true';
-        playback = playAudioElement(audio, playbackSignal, volume);
+        playback = playAudioElement(audio, playbackSignal, volume, timing);
       }
       pump();
     },
@@ -65,7 +65,9 @@ function mp3Player(volume: number, signal?: AbortSignal, scope?: SpeechScope): P
   };
 }
 
-function pcmPlayer(rate: number, volume: number, signal?: AbortSignal): Player {
+function pcmPlayer(rate: number, volume: number, signal?: AbortSignal, timing?: SpeechTimingContext): Player {
+  const contextStartedAt = performance.now();
+  let playbackLogged = false;
   const context = new AudioContext({ sampleRate: rate });
   const gain = context.createGain();
   gain.gain.value = volume;
@@ -96,6 +98,13 @@ function pcmPlayer(rate: number, volume: number, signal?: AbortSignal): Player {
       // A short lead absorbs the network jitter between chunks.
       next = Math.max(next, context.currentTime + .1);
       node.start(next);
+      if (!playbackLogged) {
+        playbackLogged = true;
+        console.info('[speech-timing] playback-start', {
+          ...(timing ? { id: timing.id, provider: timing.provider, mode: timing.mode } : { mode: 'stream' }),
+          startMs: Math.round(performance.now() - (timing?.startedAt ?? contextStartedAt)),
+        });
+      }
       next += audio.duration; active++;
     },
     end() { ended = true; settle(); return finished; },
@@ -108,19 +117,45 @@ export interface StreamSink { mp3(chunk: Uint8Array): void; pcm(chunk: Uint8Arra
 /** Runs `produce`, playing each chunk it hands over; returns its whole audio once played.
  * `onAudio` gets the whole audio as soon as it is synthesized, before the playback ends. */
 export async function streamAndPlay(volume: number, signal: AbortSignal | undefined,
-  produce: (sink: StreamSink) => Promise<Blob>, onAudio?: (audio: Blob) => void, scope?: SpeechScope): Promise<Blob> {
+  produce: (sink: StreamSink) => Promise<Blob>, onAudio?: (audio: Blob) => void, scope?: SpeechScope, timing?: SpeechTimingContext): Promise<Blob> {
   let player: Player | undefined;
   resetSpeechMarks(scope);
+  const startedAt = timing?.startedAt ?? performance.now();
+  const logBase = timing ? { id: timing.id, provider: timing.provider, mode: timing.mode } : { mode: 'stream' as const };
+  let firstChunkLogged = false;
+  let firstMarkLogged = false;
+  let markCount = 0;
   // What has been received, kept even if the speech is cut off: the history can play that part.
   const received: Uint8Array[] = [];
   const sink: StreamSink = {
-    mark: mark => addSpeechMark(mark, scope),
-    mp3: chunk => { received.push(chunk); (player ??= mp3Player(volume, signal, scope)).push(chunk); },
-    pcm: (chunk, rate) => { (player ??= pcmPlayer(rate, volume, signal)).push(chunk); },
+    mark: mark => {
+      markCount++;
+      if (!firstMarkLogged) {
+        firstMarkLogged = true;
+        console.info('[speech-timing] first-mark', { ...logBase, ms: Math.round(performance.now() - startedAt), kind: mark.kind });
+      }
+      addSpeechMark(mark, scope);
+    },
+    mp3: chunk => {
+      if (!firstChunkLogged) {
+        firstChunkLogged = true;
+        console.info('[speech-timing] first-chunk', { ...logBase, format: 'mp3', ttfaMs: Math.round(performance.now() - startedAt), bytes: chunk.length });
+      }
+      received.push(chunk);
+      (player ??= mp3Player(volume, signal, scope, timing)).push(chunk);
+    },
+    pcm: (chunk, rate) => {
+      if (!firstChunkLogged) {
+        firstChunkLogged = true;
+        console.info('[speech-timing] first-chunk', { ...logBase, format: 'pcm', ttfaMs: Math.round(performance.now() - startedAt), bytes: chunk.length, rate });
+      }
+      (player ??= pcmPlayer(rate, volume, signal, timing)).push(chunk);
+    },
   };
   try {
     const audio = await produce(sink);
     finishSpeechLoading(scope);
+    console.info('[speech-timing] loaded', { ...logBase, loadMs: Math.round(performance.now() - startedAt), bytes: audio.size, marks: markCount });
     onAudio?.(audio);
     await player?.end();
     return audio;

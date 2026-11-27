@@ -1,7 +1,7 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { isAndroid } from './android-runtime';
 import { AUTO_SPEECH_LANGUAGE, normalizeSpeechSettings, pickSpeechLanguage, type SystemSpeechSettings } from './speech-settings';
-import { playSpeechAudio, type SystemSpeechVoice } from './system-speech';
+import { playSpeechAudio, type SpeechTimingContext, type SystemSpeechVoice } from './system-speech';
 import { canStreamMp3, streamAndPlay } from './streaming-playback';
 import type { ScenarioStep } from './scenario';
 import type { SpeechMark, SpeechScope } from './speech-playback-control';
@@ -79,13 +79,14 @@ export function synthesizeEdgeSpeech(text: string, options?: SystemSpeechSetting
 
 /** Plays the speech while it streams in; returns the whole audio. */
 export async function speakEdgeSpeech(text: string, options?: SystemSpeechSettings, signal?: AbortSignal,
-  onAudio?: (audio: Blob) => void, scope?: SpeechScope): Promise<Blob> {
+  onAudio?: (audio: Blob) => void, scope?: SpeechScope, timing?: SpeechTimingContext): Promise<Blob> {
   const settings = normalizeSpeechSettings(options);
   if (!canStreamMp3()) {
     const audio = await synthesizeEdgeSpeech(text, settings, signal);
+    if (timing) console.info('[speech-timing] loaded', { id: timing.id, provider: timing.provider, mode: 'buffered', loadMs: Math.round(performance.now() - timing.startedAt), bytes: audio.size });
     onAudio?.(audio);
-    await playSpeechAudio(audio, signal, settings);
+    await playSpeechAudio(audio, signal, settings, timing);
     return audio;
   }
-  return streamAndPlay(settings.volume, signal, sink => streamEdgeSpeech(text, settings, signal, sink.mp3, sink.mark), onAudio, scope);
+  return streamAndPlay(settings.volume, signal, sink => streamEdgeSpeech(text, settings, signal, sink.mp3, sink.mark), onAudio, scope, timing);
 }

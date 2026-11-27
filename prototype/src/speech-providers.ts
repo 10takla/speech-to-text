@@ -1,6 +1,6 @@
 import type { ScenarioStep } from './scenario';
 import { normalizeSpeechProviders, speechConfigurationError, type ElevenSpeechSettings, type GeminiSpeechSettings, type SpeechProviderSettings } from './speech-provider-settings';
-import { synthesizeSystemSpeech, playSpeechAudio } from './system-speech';
+import { synthesizeSystemSpeech, playSpeechAudio, type SpeechTimingContext } from './system-speech';
 import { piperFetch } from './piper-http';
 import { createProviderFetch } from './parallel-runs/provider-fetch';
 import { speakEdgeSpeech, synthesizeEdgeSpeech } from './edge-speech';
@@ -331,12 +331,50 @@ export async function synthesizeProviderSpeech(step: ScenarioStep, text: string,
   return audio[0];
 }
 
+let nextSpeechId = 1;
+
+function startSpeechTiming(provider: string, mode: 'stream' | 'buffered', text: string): SpeechTimingContext {
+  const timing: SpeechTimingContext = { id: nextSpeechId++, provider, mode, startedAt: performance.now() };
+  console.info('[speech-timing] start', { id: timing.id, provider, mode, chars: text.trim().length });
+  return timing;
+}
+
+function logSpeechFailure(timing: SpeechTimingContext, signal: AbortSignal | undefined, error: unknown, extra?: Record<string, unknown>): void {
+  const cancelled = signal?.aborted || (error instanceof DOMException && error.name === 'AbortError');
+  const elapsedMs = Math.round(performance.now() - timing.startedAt);
+  if (cancelled) {
+    console.info('[speech-timing] cancelled', { id: timing.id, provider: timing.provider, mode: timing.mode, elapsedMs, ...extra });
+  } else {
+    console.warn('[speech-timing] error', {
+      id: timing.id, provider: timing.provider, mode: timing.mode, elapsedMs,
+      error: error instanceof Error ? error.message : String(error), ...extra,
+    });
+  }
+}
+
 export function createSpeechProvider(step: ScenarioStep, onWaiting?: (waiting: boolean) => void, scope?: SpeechScope) {
   const snapshot = structuredClone(step);
   const limitedFetch = createProviderFetch(fetch, onWaiting);
   const edge = normalizeSpeechProviders(snapshot.speechProviders).edge;
+  const provider = snapshot.speechProvider ?? 'system';
+  let currentTiming: SpeechTimingContext | undefined;
   return {
-    synthesize: (text: string, signal?: AbortSignal) => synthesizeProviderSpeech(snapshot, text, signal, limitedFetch),
+    synthesize: async (text: string, signal?: AbortSignal) => {
+      const timing = startSpeechTiming(provider, 'buffered', text);
+      currentTiming = timing;
+      try {
+        const audio = await synthesizeProviderSpeech(snapshot, text, signal, limitedFetch);
+        console.info('[speech-timing] loaded', {
+          id: timing.id, provider, mode: 'buffered',
+          loadMs: Math.round(performance.now() - timing.startedAt), bytes: audio.size,
+        });
+        return audio;
+      } catch (error) {
+        currentTiming = undefined;
+        logSpeechFailure(timing, signal, error, { stage: 'synthesize' });
+        throw error;
+      }
+    },
     // Streaming configurations play while the audio arrives.
     speak: !speechStreams(snapshot) ? undefined : async (text: string, signal?: AbortSignal, onAudio?: (audio: Blob) => void) => {
       signal?.throwIfAborted();
@@ -344,17 +382,39 @@ export function createSpeechProvider(step: ScenarioStep, onWaiting?: (waiting: b
       const problem = speechConfigurationError(snapshot.speechProvider, snapshot.speechProviders);
       if (problem) throw new Error(problem);
       const settings = normalizeSpeechProviders(snapshot.speechProviders);
-      if (snapshot.speechProvider === 'gemini') return streamAndPlay(settings.gemini.volume, signal,
-        sink => streamGeminiSpeech(settings.gemini, text, signal, limitedFetch, sink.pcm), onAudio, scope);
-      if (snapshot.speechProvider === 'elevenlabs') return streamAndPlay(settings.elevenlabs.volume, signal,
-        sink => streamElevenSpeech(settings.elevenlabs, text, signal, limitedFetch, sink.mp3), onAudio, scope);
-      // Only the chosen provider speaks: a failure is the step's error, no other voice replaces it.
-      return speakEdgeSpeech(text, edge, signal, onAudio, scope);
+      const timing = startSpeechTiming(provider, 'stream', text);
+      try {
+        const audio = snapshot.speechProvider === 'gemini'
+          ? await streamAndPlay(settings.gemini.volume, signal, sink => streamGeminiSpeech(settings.gemini, text, signal, limitedFetch, sink.pcm), onAudio, scope, timing)
+          : snapshot.speechProvider === 'elevenlabs'
+            ? await streamAndPlay(settings.elevenlabs.volume, signal, sink => streamElevenSpeech(settings.elevenlabs, text, signal, limitedFetch, sink.mp3), onAudio, scope, timing)
+            // Only the chosen provider speaks: a failure is the step's error, no other voice replaces it.
+            : await speakEdgeSpeech(text, edge, signal, onAudio, scope, timing);
+        console.info('[speech-timing] complete', {
+          id: timing.id, provider, mode: 'stream',
+          totalMs: Math.round(performance.now() - timing.startedAt), bytes: audio.size,
+        });
+        return audio;
+      } catch (error) {
+        logSpeechFailure(timing, signal, error);
+        throw error;
+      }
     },
-    play: (audio: Blob, signal?: AbortSignal) => {
-      const provider = snapshot.speechProvider ?? 'system';
+    play: async (audio: Blob, signal?: AbortSignal) => {
+      const timing = currentTiming;
+      currentTiming = undefined;
+      const playStartedAt = performance.now();
       const volume = provider === 'system' || provider === 'none' ? undefined : normalizeSpeechProviders(snapshot.speechProviders)[provider].volume;
-      return playSpeechAudio(audio, signal, volume === undefined ? snapshot.speechSettings : { voiceId: '', language: '', rate: 1, pitch: 1, volume });
+      try {
+        await playSpeechAudio(audio, signal, volume === undefined ? snapshot.speechSettings : { voiceId: '', language: '', rate: 1, pitch: 1, volume }, timing);
+        console.info('[speech-timing] complete', {
+          ...(timing ? { id: timing.id, totalMs: Math.round(performance.now() - timing.startedAt) } : {}),
+          provider, mode: 'buffered', playbackMs: Math.round(performance.now() - playStartedAt), bytes: audio.size,
+        });
+      } catch (error) {
+        if (timing) logSpeechFailure(timing, signal, error, { stage: 'play', playbackMs: Math.round(performance.now() - playStartedAt) });
+        throw error;
+      }
     },
   };
 }
