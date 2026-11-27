@@ -35,7 +35,8 @@ export function SpeechControlsView({ audio, loading = false }: { audio?: HTMLAud
 
   const changeRate = (rate: number) => {
     if (audio) setSpeechRate(audio, rate);
-    else { saveSpeechRate(rate); refresh(value => value + 1); }
+    else saveSpeechRate(rate);
+    refresh(value => value + 1);
   };
   const stepUp = () => { if (currentIndex < SPEECH_RATES.length - 1) changeRate(SPEECH_RATES[currentIndex + 1]); };
   const stepDown = () => { if (currentIndex > 0) changeRate(SPEECH_RATES[currentIndex - 1]); };

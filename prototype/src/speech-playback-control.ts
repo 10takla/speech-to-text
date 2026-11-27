@@ -218,7 +218,7 @@ export function seekBy(audio: HTMLAudioElement, seconds: number): void {
   audio.currentTime = Math.max(0, Math.min(maxEnd - .05, audio.currentTime + seconds));
 }
 
-export const SPEECH_RATES = [.75, 1, 1.25, 1.5, 1.75, 2] as const;
+export const SPEECH_RATES = [1, 1.1, 1.2, 1.3, 1.5, 1.75, 2] as const;
 
 const RATE_KEY = 'speech-playback-rate';
 

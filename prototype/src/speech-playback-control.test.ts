@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearActiveSpeech, seekBy, setActiveSpeech, togglePause } from './speech-playback-control';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { SpeechControlsView } from './SpeechControls';
+import { clearActiveSpeech, savedSpeechRate, seekBy, setActiveSpeech, SPEECH_RATES, togglePause } from './speech-playback-control';
 
 const native = vi.hoisted(() => ({ enabled: false, invoke: vi.fn(), listen: vi.fn(), action: undefined as ((action: string) => void) | undefined }));
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => native.enabled, invoke: native.invoke }));
@@ -190,5 +193,65 @@ describe('system media controls for retained speech', () => {
     await vi.waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(native.invoke).toHaveBeenCalledOnce());
     expect(native.invoke).toHaveBeenCalledWith('set_speech_media_state', { state: 'none' });
+  });
+});
+
+describe('speech playback rates', () => {
+  beforeEach(() => { localStorage.clear(); });
+
+  it('uses the 1..2 step grid and falls back from removed rates', () => {
+    expect(SPEECH_RATES).toEqual([1, 1.1, 1.2, 1.3, 1.5, 1.75, 2]);
+    localStorage.setItem('speech-playback-rate', '0.75');
+    expect(savedSpeechRate()).toBe(1);
+    localStorage.setItem('speech-playback-rate', '1.1');
+    expect(savedSpeechRate()).toBe(1.1);
+  });
+
+  it('steps through the rates with buttons and wheel, keeping pitch', () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const audio = document.createElement('audio');
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      act(() => root.render(createElement(SpeechControlsView, { audio })));
+      const value = () => host.querySelector('.speech-rate-value')?.textContent;
+      const up = () => host.querySelector<HTMLButtonElement>('.speech-rate-btn--up')!;
+      const down = () => host.querySelector<HTMLButtonElement>('.speech-rate-btn--down')!;
+      const stepper = () => host.querySelector<HTMLDivElement>('.speech-rate-stepper')!;
+
+      expect(value()).toBe('×1');
+      expect(down().disabled).toBe(true);
+      expect(up().disabled).toBe(false);
+
+      act(() => up().click());
+      expect(value()).toBe('×1,1');
+      expect(audio.playbackRate).toBe(1.1);
+      expect(audio.preservesPitch).toBe(true);
+      expect(savedSpeechRate()).toBe(1.1);
+      expect(down().disabled).toBe(false);
+
+      for (const expected of ['×1,2', '×1,3', '×1,5', '×1,75', '×2']) {
+        act(() => up().click());
+        expect(value()).toBe(expected);
+      }
+      expect(up().disabled).toBe(true);
+
+      act(() => { stepper().dispatchEvent(new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true })); });
+      expect(value()).toBe('×1,75');
+
+      act(() => { stepper().dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true })); });
+      expect(value()).toBe('×2');
+
+      for (const expected of ['×1,75', '×1,5', '×1,3', '×1,2', '×1,1', '×1']) {
+        act(() => down().click());
+        expect(value()).toBe(expected);
+      }
+      expect(down().disabled).toBe(true);
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
   });
 });
