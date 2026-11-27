@@ -8,6 +8,7 @@ import { mountGeminiTranscriptionEditor } from './gemini-transcription/editor';
 import { normalizeGeminiTranscriptionSettings } from './gemini-transcription/settings';
 import { mountDeepgramEditor } from './deepgram/editor';
 import { normalizeDeepgramSettings } from './deepgram/settings';
+import { secretInputRow } from './secret-copy';
 
 const catalogs = new Map<string, ProviderModel[]>();
 
@@ -36,7 +37,7 @@ export function mountBranchStepSettings(root: HTMLElement, step: ScenarioStep, s
       if (!control.checkValidity()) return;
       update(control.value); saveInline();
     });
-    field(title, control); return control;
+    field(title, type === 'password' ? secretInputRow(control) : control); return control;
   };
   const select = (title: string, value: string, options: [string, string][], update: (value: string) => void) => {
     const control = document.createElement('select');

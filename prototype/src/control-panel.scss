@@ -97,7 +97,7 @@ body {
   .scenario-step-setting-label { flex-wrap: wrap; max-width: 100%; margin-bottom: 0; }
   > .scenario-step-setting-label:has(textarea) { flex-basis: 100%; }
   > p, > .model-load-status, > .btn-group, > details { flex-basis: 100%; }
-  > div:not(.model-picker, .btn-group) { display: contents; }
+  > div:not(.model-picker, .secret-input-row, .btn-group) { display: contents; }
   .setting-caption { white-space: nowrap; }
   textarea { width: 100%; min-width: 0; resize: vertical; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .7rem; user-select: text; }
@@ -1447,6 +1447,36 @@ body:not(.android-app) .cp-settings-content { max-width: var(--column-min-width)
   padding: 2px 6px;
 }
 
+.secret-input-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+
+  input {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+.secret-copy-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 6px;
+
+  svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+  }
+
+  &[data-copied="true"] {
+    color: #34d399;
+  }
+}
+
 // Speech provider marker: whether the sound streams or waits for the whole synthesis.
 .speech-playback-mode {
   width: fit-content;
@@ -2254,12 +2284,14 @@ textarea:focus {
     max-width: 100%;
   }
 
-  .model-picker {
+  .model-picker,
+  .secret-input-row {
     flex: 0 1 auto;
     width: fit-content;
     max-width: 100%;
 
-    > select { flex: 0 1 auto; }
+    > select,
+    > input { flex: 0 1 auto; }
   }
 
   input[type='number'] {
@@ -2310,7 +2342,8 @@ textarea:focus {
 
     > input:not([type='checkbox']),
     > select,
-    > .model-picker {
+    > .model-picker,
+    > .secret-input-row {
       flex: 0 1 auto;
       min-width: 0;
       max-width: 100%;

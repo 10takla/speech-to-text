@@ -1,4 +1,5 @@
 import { serviceAccountProject } from './auth';
+import { secretInputRow } from '../secret-copy';
 import { fetchGoogleCloudCatalog, googleCloudCatalogError, googleCloudFeatures, googleCloudModelOptions, type GoogleCloudLocation } from './catalog';
 import { GOOGLE_CLOUD_FEATURES, googleCloudConfigurationError, type GoogleCloudSettings } from './settings';
 
@@ -15,7 +16,7 @@ export function mountGoogleCloudEditor(root: HTMLElement, settings: GoogleCloudS
   const grid = document.createElement('div'); grid.className = 'form-grid'; root.append(grid);
   const field = <T extends HTMLInputElement | HTMLSelectElement>(title: string, control: T): T => {
     const label = document.createElement('label'); label.className = 'form-field form-field--important';
-    label.append(`${title} *`, control); grid.append(label);
+    label.append(`${title} *`, control instanceof HTMLInputElement && control.type === 'password' ? secretInputRow(control) : control); grid.append(label);
     control.required = true; control.setAttribute('aria-label', title); return control;
   };
   const project = document.createElement('input'); project.value = settings.projectId;

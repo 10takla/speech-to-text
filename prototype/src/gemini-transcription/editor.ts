@@ -1,4 +1,5 @@
 import type { ProviderModel } from '../provider-models';
+import { secretInputRow } from '../secret-copy';
 import { fetchGeminiTranscriptionCatalog } from './catalog';
 import { GEMINI_TRANSCRIPTION_LANGUAGES, geminiTranscriptionConfigurationError, type GeminiTranscriptionSettings } from './settings';
 
@@ -16,10 +17,11 @@ export function mountGeminiTranscriptionEditor(root: HTMLElement, settings: Gemi
   const field = <T extends HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(title: string, input: T, required = false): T => {
     const label = document.createElement('label'); label.className = `form-field${required ? ' form-field--important' : ''}`;
     input.setAttribute('aria-label', title); input.required = required;
-    label.append(`${title}${required ? ' *' : ''}`, input); grid.append(label); return input;
+    label.append(`${title}${required ? ' *' : ''}`, input instanceof HTMLInputElement && input.type === 'password' ? secretInputRow(input) : input); grid.append(label); return input;
   };
-  const key = field('API-ключ Google AI Studio', document.createElement('input'), true);
-  key.type = 'password'; key.autocomplete = 'off'; key.value = settings.apiKey; key.placeholder = 'AIza…';
+  const keyInput = document.createElement('input');
+  keyInput.type = 'password'; keyInput.autocomplete = 'off'; keyInput.value = settings.apiKey; keyInput.placeholder = 'AIza…';
+  const key = field('API-ключ Google AI Studio', keyInput, true);
   const link = document.createElement('a'); link.href = 'https://aistudio.google.com/apikey'; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = 'Получить API-ключ'; root.append(link);
   const model = field('Модель транскрибации', document.createElement('select'), true);
   const language = field('Язык', document.createElement('select'));

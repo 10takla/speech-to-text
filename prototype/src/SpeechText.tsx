@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { seekTo, useActiveSpeech, useSpeechLoading, useSpeechMarks, useSpeechTime, type SpeechMark } from './speech-playback-control';
+import { seekTo, useActiveSpeech, useSpeechLoading, useSpeechMarks, useSpeechTime, type SpeechAudio, type SpeechMark } from './speech-playback-control';
 import './speech-text.scss';
 
 interface Span { start: number; end: number; from: number; to: number }
@@ -108,7 +108,7 @@ function useTrackLines(box: React.RefObject<HTMLDivElement | null>, sentences: r
  * light shows where the next track is still to come. The word being spoken is marked, a click
  * on a word (or on a track) moves the speech there. */
 export function SpeechTextView({ body, audio, marks, loading = false, done = !audio, onSeek }: {
-  body: string; audio?: HTMLAudioElement | null; marks: readonly SpeechMark[]; loading?: boolean;
+  body: string; audio?: SpeechAudio | null; marks: readonly SpeechMark[]; loading?: boolean;
   // After the speech the whole text is spoken: every track stays, filled.
   done?: boolean; onSeek?(seconds: number): void;
 }) {
@@ -120,6 +120,7 @@ export function SpeechTextView({ body, audio, marks, loading = false, done = !au
   const box = useRef<HTMLDivElement>(null);
   const text = useRef<HTMLSpanElement>(null);
   const [selecting, setSelecting] = useState(false);
+  const [hoveredSentence, setHoveredSentence] = useState<number | null>(null);
   const selectingRef = useRef(false);
   const words = useMemo(() => locate(body, marks, 'WordBoundary'), [body, marks]);
   const sentences = useMemo(() => locate(body, marks, 'SentenceBoundary'), [body, marks]);
@@ -134,6 +135,7 @@ export function SpeechTextView({ body, audio, marks, loading = false, done = !au
   const lines = useTrackLines(box, sentences, rangeOf, `${body}|${marks.length}|${loading}`);
   let current = -1;
   if (!done && listening) words.forEach((word, index) => { if (word.from <= time) current = index; });
+  const currentSentence = !done && listening ? sentences.findIndex(sentence => sentence.from <= time && time < sentence.to) : -1;
 
   // The spoken word.
   useEffect(() => {
@@ -163,6 +165,7 @@ export function SpeechTextView({ body, audio, marks, loading = false, done = !au
       selectingRef.current = true;
       element.classList.add('speech-text--selecting');
       setSelecting(true);
+      setHoveredSentence(null);
       setHighlight('speech-hover', null, owner);
     };
     const checkButtons = (event: Event) => {
@@ -187,36 +190,60 @@ export function SpeechTextView({ body, audio, marks, loading = false, done = !au
 
   // A new speech follows the voice again.
   useEffect(() => { if (!marks.length) delete scrollFrame(box.current)?.dataset.userScrolled; }, [marks.length]);
-  // Keeps the spoken word in view of the (height-limited) text, unless the user has scrolled it.
+  // Keeps the spoken word (or active sentence when word marks are absent) in view, unless the user has scrolled it.
   useEffect(() => {
-    const word = current >= 0 ? words[current] : undefined;
+    const anchor = current >= 0 ? words[current] : currentSentence >= 0 ? sentences[currentSentence] : undefined;
     const frame = scrollFrame(box.current);
-    const rect = word && rangeOf(word.start, word.end)?.getBoundingClientRect();
+    const rect = anchor && rangeOf(anchor.start, anchor.end)?.getBoundingClientRect();
     if (!rect || !frame || frame.dataset.userScrolled) return;
     const area = frame.getBoundingClientRect();
     const top = rect.top - area.top + frame.scrollTop, bottom = rect.bottom - area.top + frame.scrollTop;
     if (top < frame.scrollTop || bottom > frame.scrollTop + frame.clientHeight) frame.scrollTop = Math.max(0, top - frame.clientHeight / 3);
-  }, [current, words, rangeOf]);
+  }, [current, currentSentence, words, sentences, rangeOf]);
 
-  const wordAt = (event: React.MouseEvent<HTMLElement>) => {
+  const targetAt = (event: React.MouseEvent<HTMLElement>) => {
     const offset = offsetAt(event.currentTarget, event.clientX, event.clientY);
-    return offset === undefined ? undefined : words.find(word => offset >= word.start && offset < word.end);
+    if (offset === undefined) return undefined;
+    if (words.length) {
+      const word = words.find(item => offset >= item.start && offset < item.end);
+      return word ? { start: word.start, end: word.end, time: word.from, sentenceIndex: null as number | null } : undefined;
+    }
+    const sentenceIndex = sentences.findIndex(item => offset >= item.start && offset < item.end);
+    if (sentenceIndex < 0) return undefined;
+    const sentence = sentences[sentenceIndex];
+    // Snap to the word under the cursor so clicking the first word lands on exact sentence.from
+    // and clicking mid-sentence seeks proportionally right where the progress bar sits underneath.
+    let start = offset;
+    let end = offset;
+    if (!/\s/.test(body[offset] ?? '')) {
+      while (start > sentence.start && !/\s/.test(body[start - 1])) start--;
+      while (end < sentence.end && !/\s/.test(body[end])) end++;
+    }
+    const fraction = Math.max(0, Math.min(1, (start - sentence.start) / Math.max(1, sentence.end - sentence.start)));
+    return { start, end, time: timeAtFill(sentence, words, fraction), sentenceIndex };
   };
   const fills = sentences.map(sentence => sentenceFill(sentence, words, time));
   const sentenceAt = sentences.find(sentence => sentence.from <= time && time < sentence.to);
+  const hovered = audio && !selecting ? hoveredSentence : null;
   const last = lines[sentences.length - 1]?.at(-1);
-  return <div ref={box} className={`speech-text${audio ? ' speech-text--seekable' : ''}${selecting ? ' speech-text--selecting' : ''}`}>
+  return <div ref={box} className={`speech-text${audio ? ' speech-text--seekable' : ''}${selecting ? ' speech-text--selecting' : ''}`}
+    onMouseLeave={() => setHoveredSentence(null)}>
     <span ref={text}
       onMouseMove={audio ? event => {
         if (selectingRef.current || (event.buttons & 1) !== 0) {
           setHighlight('speech-hover', null, owner);
+          setHoveredSentence(null);
           return;
         }
-        const word = wordAt(event);
-        setHighlight('speech-hover', word ? rangeOf(word.start, word.end) : null, owner);
+        const target = targetAt(event);
+        setHighlight('speech-hover', target && target.end > target.start ? rangeOf(target.start, target.end) : null, owner);
+        if (!words.length) setHoveredSentence(target?.sentenceIndex ?? null);
       } : undefined}
-      onMouseLeave={() => setHighlight('speech-hover', null, owner)}
-      onClick={audio ? event => { const word = wordAt(event); if (word && window.getSelection()?.isCollapsed !== false) onSeek?.(word.from); } : undefined}>{body}</span>
+      onMouseLeave={event => {
+        setHighlight('speech-hover', null, owner);
+        if (!words.length && !(event.relatedTarget as Element | null)?.closest('.speech-bar')) setHoveredSentence(null);
+      }}
+      onClick={audio ? event => { const target = targetAt(event); if (target && window.getSelection()?.isCollapsed !== false) onSeek?.(target.time); } : undefined}>{body}</span>
     <div className="speech-bars" aria-hidden="true">
       {sentences.map((sentence, index) => {
         const pieces = lines[index] ?? [];
@@ -226,8 +253,11 @@ export function SpeechTextView({ body, audio, marks, loading = false, done = !au
           const start = before;
           before += piece.width;
           const filled = Math.max(0, Math.min(piece.width, (fills[index] ?? 0) / 100 * total - start));
-          return <div key={`${index}-${line}`} className={`speech-bar${sentence === sentenceAt ? ' speech-bar--current' : ''}`}
+          return <div key={`${index}-${line}`}
+            className={`speech-bar${sentence === sentenceAt ? ' speech-bar--current' : ''}${hovered === index ? ' speech-bar--hovered' : ''}`}
             style={{ left: piece.left, top: piece.top + 1, width: piece.width }}
+            onMouseEnter={audio ? () => setHoveredSentence(index) : undefined}
+            onMouseLeave={audio ? () => setHoveredSentence(prev => prev === index ? null : prev) : undefined}
             onPointerDown={audio ? event => {
               const bar = event.currentTarget.getBoundingClientRect();
               if (total) onSeek?.(timeAtFill(sentence, words, Math.max(0, Math.min(1, (start + event.clientX - bar.left) / total))));

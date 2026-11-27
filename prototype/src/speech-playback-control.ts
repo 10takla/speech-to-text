@@ -2,9 +2,25 @@ import { createContext, useContext, useEffect, useState, useSyncExternalStore } 
 import { isTauri } from '@tauri-apps/api/core';
 import { connectNativeSpeechMedia } from './speech-native-media';
 
-// The speech that plays while it streams in (MP3: Edge, ElevenLabs). The overlay
-// controls it locally: the service only sends audio, everything received stays
-// in the element's buffer, so pause, seeking and speed need no new requests.
+// The speech that plays while it streams in (MP3: Edge, ElevenLabs; PCM: Deepgram, Gemini 3.x).
+// The overlay controls it locally: the service only sends audio, everything received stays
+// in the player's buffer, so pause, seeking and speed need no new requests.
+
+/** Audio player controlled by the overlay and system media controls (`HTMLAudioElement` or streamed PCM player). */
+export interface SpeechAudio {
+  currentTime: number;
+  readonly duration: number;
+  readonly paused: boolean;
+  readonly ended: boolean;
+  readonly buffered: Pick<TimeRanges, 'length' | 'end'>;
+  playbackRate: number;
+  preservesPitch: boolean;
+  dataset: Record<string, string | undefined>;
+  play(): Promise<void>;
+  pause(): void;
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions): void;
+  removeEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions): void;
+}
 
 /** A spoken word or sentence and when it sounds, in seconds from the start of the audio. */
 export interface SpeechMark { kind: 'WordBoundary' | 'SentenceBoundary'; text: string; from: number; to: number }
@@ -17,7 +33,7 @@ const SHARED_SCOPE: SpeechScope = {};
 export const SpeechScopeContext = createContext<SpeechScope>(SHARED_SCOPE);
 
 interface SpeechState {
-  active?: HTMLAudioElement;
+  active?: SpeechAudio;
   marks: readonly SpeechMark[];
   // The service is still sending the audio (until the last chunk has arrived).
   streaming: boolean;
@@ -35,7 +51,7 @@ const notify = (state: SpeechState) => state.listeners.forEach(listener => liste
 const subscribe = (state: SpeechState) => (listener: () => void) => { state.listeners.add(listener); return () => { state.listeners.delete(listener); }; };
 
 // The system media controls follow one speech: the one that plays, else any.
-let mediaOwner: { audio: HTMLAudioElement; cleanup?: () => void } | undefined;
+let mediaOwner: { audio: SpeechAudio; cleanup?: () => void } | undefined;
 function syncMedia(): void {
   const audios = [...states.values()].flatMap(state => state.active ? [state.active] : []);
   const audio = audios.find(item => !item.paused) ?? audios[0];
@@ -50,7 +66,7 @@ export function isOtherSpeechPlaying(scope?: SpeechScope): boolean {
   return [...states.values()].some(state => state !== own && !!state.active && !state.active.paused && !state.active.ended);
 }
 
-export function setActiveSpeech(audio: HTMLAudioElement | undefined, cleanup?: () => void, scope?: SpeechScope): void {
+export function setActiveSpeech(audio: SpeechAudio | undefined, cleanup?: () => void, scope?: SpeechScope): void {
   const state = stateOf(scope);
   if (state.active === audio) return;
   state.detach?.();
@@ -76,7 +92,7 @@ export function setActiveSpeech(audio: HTMLAudioElement | undefined, cleanup?: (
   notify(state);
 }
 
-function clearState(state: SpeechState, audio?: HTMLAudioElement): void {
+function clearState(state: SpeechState, audio?: SpeechAudio): void {
   if (audio && state.active !== audio) return;
   state.detach?.();
   state.detach = undefined;
@@ -90,7 +106,7 @@ function clearState(state: SpeechState, audio?: HTMLAudioElement): void {
 }
 
 /** Without a scope and without audio: all speeches. */
-export function clearActiveSpeech(audio?: HTMLAudioElement, scope?: SpeechScope): void {
+export function clearActiveSpeech(audio?: SpeechAudio, scope?: SpeechScope): void {
   if (scope || audio) { clearState(stateOf(scope), audio); return; }
   for (const state of states.values()) clearState(state);
 }
@@ -103,7 +119,7 @@ export function disposeSpeechScope(scope: SpeechScope): void {
   states.delete(scope);
 }
 
-function connectMediaControls(audio: HTMLAudioElement): (() => void) | undefined {
+function connectMediaControls(audio: SpeechAudio): (() => void) | undefined {
   const play = () => { if (audio.paused || audio.ended) togglePause(audio); };
   const pause = () => { audio.dataset.userPaused = 'true'; audio.pause(); };
   // WebView2 withdraws its automatic Windows session once the audio has ended.
@@ -132,7 +148,7 @@ function connectMediaControls(audio: HTMLAudioElement): (() => void) | undefined
 /** The marks arrive with the audio; a new speech starts with none. */
 export function resetSpeechMarks(scope?: SpeechScope): void {
   const state = stateOf(scope);
-  if (!state.marks.length && !state.streaming) return;
+  if (!state.marks.length && state.streaming) return;
   state.marks = [];
   state.streaming = true;
   notify(state);
@@ -153,7 +169,14 @@ export function useSpeechLoading(): boolean {
 
 export function addSpeechMark(mark: SpeechMark, scope?: SpeechScope): void {
   const state = stateOf(scope);
-  state.marks = [...state.marks, mark];
+  const previous = state.marks[state.marks.length - 1];
+  // Update an in-progress mark in place when its end time grows as more streamed audio arrives.
+  if (previous && previous.kind === mark.kind && previous.from === mark.from && previous.text === mark.text) {
+    if (previous.to === mark.to) return;
+    state.marks = [...state.marks.slice(0, -1), mark];
+  } else {
+    state.marks = [...state.marks, mark];
+  }
   notify(state);
 }
 
@@ -165,13 +188,13 @@ export function useSpeechMarks(): readonly SpeechMark[] {
   return useSyncExternalStore(subscribe(state), () => state.marks);
 }
 
-export function useActiveSpeech(): HTMLAudioElement | undefined {
+export function useActiveSpeech(): SpeechAudio | undefined {
   const state = stateOf(useContext(SpeechScopeContext));
   return useSyncExternalStore(subscribe(state), () => state.active);
 }
 
 /** The audio's position while it plays, smoothly (about every frame). */
-export function useSpeechTime(audio: HTMLAudioElement | undefined): number {
+export function useSpeechTime(audio: SpeechAudio | undefined): number {
   const [time, setTime] = useState(0);
   useEffect(() => {
     if (!audio) return;
@@ -187,15 +210,15 @@ export function useSpeechTime(audio: HTMLAudioElement | undefined): number {
 }
 
 /** Moves the playback to `seconds`, within what has been received. */
-export function seekTo(audio: HTMLAudioElement, seconds: number): void {
+export function seekTo(audio: SpeechAudio, seconds: number): void {
   const maxEnd = Math.max(receivedEnd(audio), Number.isFinite(audio.duration) ? audio.duration : 0);
   audio.currentTime = Math.max(0, Math.min(maxEnd - .05, seconds));
 }
 
 /** A pause by the user survives the end of a recording, which otherwise resumes the speech. */
-export const isUserPaused = (audio: HTMLAudioElement) => audio.dataset?.userPaused === 'true';
+export const isUserPaused = (audio: SpeechAudio) => audio.dataset?.userPaused === 'true';
 
-export function togglePause(audio: HTMLAudioElement): void {
+export function togglePause(audio: SpeechAudio): void {
   if (audio.ended || audio.currentTime >= audio.duration) audio.currentTime = 0;
   if (audio.paused) {
     if (audio.dataset) delete audio.dataset.userPaused;
@@ -208,13 +231,13 @@ export function togglePause(audio: HTMLAudioElement): void {
 }
 
 /** End of the received audio: seeking forward stops there. */
-export function receivedEnd(audio: HTMLAudioElement): number {
+export function receivedEnd(audio: SpeechAudio): number {
   const ranges = audio.buffered;
   return ranges.length ? ranges.end(ranges.length - 1) : 0;
 }
 
-export function seekBy(audio: HTMLAudioElement, seconds: number): void {
-  const maxEnd = Math.max(receivedEnd(audio), audio.duration || 0);
+export function seekBy(audio: SpeechAudio, seconds: number): void {
+  const maxEnd = Math.max(receivedEnd(audio), Number.isFinite(audio.duration) ? audio.duration : 0);
   audio.currentTime = Math.max(0, Math.min(maxEnd - .05, audio.currentTime + seconds));
 }
 
@@ -235,7 +258,7 @@ export function saveSpeechRate(rate: number): void {
   try { localStorage.setItem(RATE_KEY, String(rate)); } catch { /* The speed is just not remembered. */ }
 }
 
-export function setSpeechRate(audio: HTMLAudioElement, rate: number): void {
+export function setSpeechRate(audio: SpeechAudio, rate: number): void {
   // The voice keeps its pitch when sped up.
   audio.preservesPitch = true;
   audio.playbackRate = rate;
@@ -243,7 +266,7 @@ export function setSpeechRate(audio: HTMLAudioElement, rate: number): void {
 }
 
 /** A new speech starts at the remembered speed; speeches already playing keep theirs. */
-export function applySavedSpeechRate(audio: HTMLAudioElement): void {
+export function applySavedSpeechRate(audio: SpeechAudio): void {
   const rate = savedSpeechRate();
   if (rate !== 1) { audio.preservesPitch = true; audio.playbackRate = rate; }
 }

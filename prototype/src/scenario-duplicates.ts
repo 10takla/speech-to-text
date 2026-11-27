@@ -52,6 +52,16 @@ function significantSettings(step: ScenarioStep, defaults: ScenarioStepSettingsD
     const { apiKey: _key, ...options } = settings.gemini;
     return { provider, ...options };
   }
+  if (provider === 'deepgram') {
+    const { apiKey: _key, model, voice, speed, expressivity, normalizeVolume, volume } = settings.deepgram;
+    const isFlux = model === 'flux' || voice.startsWith('flux-');
+    return {
+      provider, model, voice, volume,
+      speed: isFlux || model === 'aura-2' ? speed : undefined,
+      expressivity: isFlux ? expressivity : undefined,
+      normalizeVolume: isFlux ? normalizeVolume : undefined,
+    };
+  }
   const { apiKey: _key, canUseStyle, canUseSpeakerBoost, style, speakerBoost, ...options } = settings.elevenlabs;
   return { provider, ...options, style: canUseStyle ? style : undefined, speakerBoost: canUseSpeakerBoost ? speakerBoost : undefined };
 }

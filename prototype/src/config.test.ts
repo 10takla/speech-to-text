@@ -38,7 +38,7 @@ beforeEach(() => {
 });
 
 describe('settings parsing', () => {
-  it.each(['piper', 'gemini', 'elevenlabs'] as const)('preserves %s and all independent provider settings through saving and JSON import', provider => {
+  it.each(['piper', 'gemini', 'elevenlabs', 'deepgram'] as const)('preserves %s and all independent provider settings through saving and JSON import', provider => {
     const settings = defaultSettings();
     const step = settings.scenarios.find(scenario => scenario.id === 'voice-answer-scenario')!.steps.find(step => step.type === 'speak')!;
     step.speechProvider = provider;
@@ -46,6 +46,7 @@ describe('settings parsing', () => {
       piper: { url: 'http://192.168.1.2:5000', voice: 'ru_RU-irina-medium', speakerId: 2, volume: 0, noiseScale: 0 },
       gemini: { apiKey: 'test-gemini', model: 'gemini-flash-tts', voice: 'Kore', style: 'спокойно' },
       elevenlabs: { apiKey: 'test-eleven', model: 'eleven_multilingual_v2', voice: 'voice', volume: .3 },
+      deepgram: { apiKey: 'test-deepgram', model: 'flux', voice: 'flux-olga-ru', speed: 1.15, expressivity: 1, normalizeVolume: false, volume: .8 },
     });
     saveSettings(settings);
     for (const restored of [loadSettings(), parseSettingsJson(JSON.stringify(settings))]) {

@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { invokeCommand } from './tauri-commands';
+import type { SpeechAudio } from './speech-playback-control';
 
 type Action = 'play' | 'pause' | 'stop';
 type PlaybackState = 'none' | 'paused' | 'playing';
@@ -12,7 +13,7 @@ function publish(state: PlaybackState) {
   pending = pending.then(() => invokeCommand(invoke, 'set_speech_media_state', { state })).catch(console.warn);
 }
 
-export function connectNativeSpeechMedia(audio: HTMLAudioElement, actions: Record<Action, () => void>): () => void {
+export function connectNativeSpeechMedia(audio: SpeechAudio, actions: Record<Action, () => void>): () => void {
   let disposed = false;
   let ready = false;
   let unlisten: (() => void) | undefined;

@@ -5,10 +5,11 @@ import { piperFetch } from './piper-http';
 import { createProviderFetch } from './parallel-runs/provider-fetch';
 import { speakEdgeSpeech, synthesizeEdgeSpeech } from './edge-speech';
 import { canStreamMp3, streamAndPlay } from './streaming-playback';
-import type { SpeechScope } from './speech-playback-control';
+import type { SpeechMark, SpeechScope } from './speech-playback-control';
+import { fetchDeepgramSpeechCatalog, streamDeepgramSpeech } from './deepgram/speech';
 
 
-export interface SpeechVoice { id: string; name: string; language?: string; speakers?: { id: number; name: string }[]; defaults?: Record<string, number> }
+export interface SpeechVoice { id: string; name: string; language?: string; model?: string; speakers?: { id: number; name: string }[]; defaults?: Record<string, number> }
 export interface SpeechModel { id: string; name: string; languages?: { id: string; name: string }[]; style?: boolean; speakerBoost?: boolean }
 export interface SpeechCatalog { models: SpeechModel[]; voices: SpeechVoice[]; notice?: string }
 type Json = Record<string, any>;
@@ -33,26 +34,30 @@ async function json(fetcher: typeof fetch, url: string, headers: Record<string, 
   return response.json();
 }
 
-export async function fetchSpeechCatalog(provider: 'gemini' | 'elevenlabs' | 'piper', settings: SpeechProviderSettings,
-  signal?: AbortSignal, fetcher: typeof fetch = fetch, piper: PiperTransport = piperFetch): Promise<SpeechCatalog> {
+export async function fetchSpeechCatalog(provider: 'gemini' | 'elevenlabs' | 'piper' | 'deepgram', settings: SpeechProviderSettings,
+  signal?: AbortSignal, fetcher?: typeof fetch, piper: PiperTransport = piperFetch): Promise<SpeechCatalog> {
   signal = requestSignal(signal, 20_000);
   if (provider === 'piper') {
     const response = await piper(settings.piper.url, 'voices', undefined, signal);
     await checked(response, 'Piper');
     return { models: [], voices: parsePiperVoices(await response.json()) };
   }
+  if (provider === 'deepgram') {
+    return fetchDeepgramSpeechCatalog(settings.deepgram.apiKey, signal, fetcher);
+  }
+  const http = fetcher ?? fetch;
   const key = settings[provider].apiKey.trim();
   if (!key) throw new Error('Укажите API-ключ.');
   if (provider === 'elevenlabs') {
     const headers = { 'xi-api-key': key };
-    const modelsBody = await json(fetcher, `${elevenBase}/v1/models`, headers, signal);
+    const modelsBody = await json(http, `${elevenBase}/v1/models`, headers, signal);
     const voices: SpeechVoice[] = [];
     let next = '';
     const seen = new Set<string>();
     do {
       const query = new URLSearchParams({ page_size: '100' });
       if (next) query.set('next_page_token', next);
-      const body = object(await json(fetcher, `${elevenBase}/v2/voices?${query}`, headers, signal));
+      const body = object(await json(http, `${elevenBase}/v2/voices?${query}`, headers, signal));
       for (const voice of array(body.voices)) if (typeof voice.voice_id === 'string') {
         voices.push({ id: voice.voice_id, name: voice.name || voice.voice_id, language: voice.labels?.language });
       }
@@ -72,7 +77,7 @@ export async function fetchSpeechCatalog(provider: 'gemini' | 'elevenlabs' | 'pi
   do {
     const query = new URLSearchParams();
     if (next) query.set('pageToken', next);
-    const body = object(await json(fetcher, `${geminiBase}/models?${query}`, headers, signal));
+    const body = object(await json(http, `${geminiBase}/models?${query}`, headers, signal));
     for (const model of array(body.models)) {
       // Flash TTS has a free tier; Pro TTS is paid and is not offered here.
       if (typeof model.name !== 'string' || !/tts/i.test(model.name) || !/flash/i.test(model.name)) continue;
@@ -89,7 +94,7 @@ export async function fetchSpeechCatalog(provider: 'gemini' | 'elevenlabs' | 'pi
   do {
     const query = new URLSearchParams({ page_size: '100', type: 'prebuilt' });
     if (next) query.set('page_token', next);
-    const response = await fetcher(`${geminiBase}/voices?${query}`, { headers, signal });
+    const response = await http(`${geminiBase}/voices?${query}`, { headers, signal });
     // Older Gemini deployments have no voice discovery endpoint; these built-in voices are documented.
     if (response.status === 404 || response.status === 501) {
       return { models, voices: ['Kore', 'Puck', 'Charon', 'Aoede', 'Fenrir', 'Leda', 'Orus', 'Zephyr'].map(id => ({ id, name: id })),
@@ -167,22 +172,22 @@ const geminiInteractions = (model: string) => {
 // step.delta events) stream PCM; 2.5 Flash TTS sends the whole audio in one chunk at the end.
 const geminiStreams = (model: string) => (geminiVersion(model)?.[0] ?? 0) >= 3;
 
-/** The step's speech has its own player in the overlay (MP3 streams): it needs no turn in the playback queue. */
+/** The step's speech has its own player in the overlay (streamed MP3 or PCM): it needs no turn in the playback queue. */
 export function speechHasOwnPlayer(step: Pick<ScenarioStep, 'speechProvider' | 'speechProviders'>): boolean {
-  const provider = step.speechProvider ?? 'system';
-  return (provider === 'edge' || provider === 'elevenlabs') && canStreamMp3();
+  return speechStreams(step);
 }
 
 /** Whether the step's speech plays while it is synthesized. */
 export function speechStreams(step: Pick<ScenarioStep, 'speechProvider' | 'speechProviders'>): boolean {
   const provider = step.speechProvider ?? 'system';
+  if (provider === 'deepgram') return true;
   if (provider === 'edge' || provider === 'elevenlabs') return canStreamMp3();
   return provider === 'gemini' && geminiStreams(normalizeSpeechProviders(step.speechProviders).gemini.model);
 }
 
-function elevenRequest(config: ElevenSpeechSettings, text: string, signal: AbortSignal): RequestInit {
+function elevenRequest(config: ElevenSpeechSettings, text: string, signal: AbortSignal, accept = 'audio/mpeg'): RequestInit {
   return {
-    method: 'POST', signal, headers: { 'xi-api-key': config.apiKey.trim(), 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
+    method: 'POST', signal, headers: { 'xi-api-key': config.apiKey.trim(), 'Content-Type': 'application/json', Accept: accept },
     body: JSON.stringify({ text, model_id: config.model, ...(config.language && !config.model.includes('multilingual_v2') ? { language_code: config.language } : {}),
       voice_settings: { stability: config.stability, similarity_boost: config.similarity,
         ...(config.canUseStyle ? { style: config.style } : {}), speed: config.speed,
@@ -216,13 +221,117 @@ async function readBody(response: Response, onChunk: (chunk: Uint8Array) => void
   }
 }
 
+const WORD_CHAR = /[\p{L}\p{N}]/u;
+const SENTENCE_END = /[.!?…]/;
+const SENTENCE_CLOSE = /["'»”’)\]]/;
+
+interface TimedChar { ch: string; from: number; to: number }
+
+// Converts ElevenLabs character alignment chunks into WordBoundary and SentenceBoundary marks.
+function createElevenAlignmentTracker(onMark: (mark: SpeechMark) => void) {
+  let word: TimedChar[] = [];
+  let sentence: TimedChar[] = [];
+  let pendingSentenceEnd = false;
+  let lastEnd = 0;
+
+  const emitWord = () => {
+    let start = 0, end = word.length;
+    while (start < end && !WORD_CHAR.test(word[start].ch)) start++;
+    while (end > start && !WORD_CHAR.test(word[end - 1].ch)) end--;
+    if (end > start) {
+      const text = word.slice(start, end).map(item => item.ch).join('');
+      const from = word[start].from;
+      const to = Math.max(from, word[end - 1].to);
+      onMark({ kind: 'WordBoundary', text, from, to });
+    }
+    word = [];
+  };
+
+  const emitSentence = () => {
+    let start = 0, end = sentence.length;
+    while (start < end && /^\s+$/.test(sentence[start].ch)) start++;
+    while (end > start && /^\s+$/.test(sentence[end - 1].ch)) end--;
+    if (end > start) {
+      const text = sentence.slice(start, end).map(item => item.ch).join('');
+      const from = sentence[start].from;
+      const to = Math.max(from, sentence[end - 1].to);
+      onMark({ kind: 'SentenceBoundary', text, from, to });
+    }
+    sentence = [];
+    pendingSentenceEnd = false;
+  };
+
+  const push = (alignment: unknown) => {
+    const data = object(alignment);
+    const chars = Array.isArray(data.characters) ? data.characters : [];
+    const starts = Array.isArray(data.character_start_times_seconds) ? data.character_start_times_seconds : [];
+    const ends = Array.isArray(data.character_end_times_seconds) ? data.character_end_times_seconds : [];
+    const count = Math.min(chars.length, starts.length, ends.length);
+    if (!count) return;
+    let firstStart: number | undefined;
+    for (let i = 0; i < count; i++) {
+      const value = Number(starts[i]);
+      if (Number.isFinite(value)) { firstStart = value; break; }
+    }
+    // Cumulative timestamps are expected; if a chunk resets to 0, offset by the previous end.
+    const offset = firstStart !== undefined && lastEnd > 0.05 && firstStart + 0.05 < lastEnd ? lastEnd : 0;
+    for (let i = 0; i < count; i++) {
+      const ch = typeof chars[i] === 'string' ? chars[i] : '';
+      const rawFrom = Number(starts[i]), rawTo = Number(ends[i]);
+      if (!ch || !Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) continue;
+      const from = rawFrom + offset;
+      const to = Math.max(from, rawTo + offset);
+      if (to > lastEnd) lastEnd = to;
+      if (/[\r\n]/.test(ch)) {
+        emitWord();
+        emitSentence();
+        continue;
+      }
+      if (/^\s+$/.test(ch)) {
+        emitWord();
+        if (pendingSentenceEnd) emitSentence();
+        else if (sentence.length) sentence.push({ ch, from, to });
+        continue;
+      }
+      const item: TimedChar = { ch, from, to };
+      word.push(item);
+      sentence.push(item);
+      if (SENTENCE_END.test(ch)) pendingSentenceEnd = true;
+      else if (pendingSentenceEnd && !SENTENCE_CLOSE.test(ch)) pendingSentenceEnd = false;
+    }
+  };
+
+  const flush = () => { emitWord(); emitSentence(); };
+  return { push, flush };
+}
+
 export async function streamElevenSpeech(config: ElevenSpeechSettings, text: string, signal: AbortSignal | undefined,
-  fetcher: typeof fetch, onChunk: (chunk: Uint8Array) => void): Promise<Blob> {
-  const response = await fetcher(`${elevenBase}/v1/text-to-speech/${encodeURIComponent(config.voice)}/stream?output_format=mp3_44100_128`,
-    elevenRequest(config, text, requestSignal(signal, 120_000)));
+  fetcher: typeof fetch, onChunk: (chunk: Uint8Array) => void, onMark?: (mark: SpeechMark) => void): Promise<Blob> {
+  const response = await fetcher(`${elevenBase}/v1/text-to-speech/${encodeURIComponent(config.voice)}/stream/with-timestamps?output_format=mp3_44100_128`,
+    elevenRequest(config, text, requestSignal(signal, 120_000), 'application/json'));
   await checked(response, 'ElevenLabs', config.apiKey.trim());
+  const decoder = new TextDecoder();
   const chunks: Uint8Array[] = [];
-  await readBody(response, chunk => { chunks.push(chunk); onChunk(chunk); });
+  const tracker = onMark ? createElevenAlignmentTracker(onMark) : undefined;
+  let pending = '';
+  const handle = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const body = object(JSON.parse(trimmed));
+    if (typeof body.audio_base64 === 'string' && body.audio_base64) {
+      const bytes = base64Bytes(body.audio_base64);
+      if (bytes.length) { chunks.push(bytes); onChunk(bytes); }
+    }
+    if (tracker && body.alignment) tracker.push(body.alignment);
+  };
+  await readBody(response, chunk => {
+    pending += decoder.decode(chunk, { stream: true });
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop() ?? '';
+    lines.forEach(handle);
+  });
+  handle(pending + decoder.decode());
+  tracker?.flush();
   if (!chunks.length) throw new Error('ElevenLabs вернул пустое аудио.');
   return new Blob(chunks as BlobPart[], { type: 'audio/mpeg' });
 }
@@ -313,6 +422,9 @@ export async function synthesizeProviderSpeech(step: ScenarioStep, text: string,
     if (!blob.size) throw new Error('ElevenLabs вернул пустое аудио.');
     return new Blob([blob], { type: 'audio/mpeg' });
   }
+  if (provider === 'deepgram') {
+    return streamDeepgramSpeech(settings.deepgram, text, signal, () => {});
+  }
   const config = settings.gemini;
   const interactions = geminiInteractions(config.model);
   response = await fetcher(interactions ? `${geminiBase}/interactions` : `${geminiBase}/models/${encodeURIComponent(config.model)}:generateContent`, {
@@ -387,9 +499,11 @@ export function createSpeechProvider(step: ScenarioStep, onWaiting?: (waiting: b
         const audio = snapshot.speechProvider === 'gemini'
           ? await streamAndPlay(settings.gemini.volume, signal, sink => streamGeminiSpeech(settings.gemini, text, signal, limitedFetch, sink.pcm), onAudio, scope, timing)
           : snapshot.speechProvider === 'elevenlabs'
-            ? await streamAndPlay(settings.elevenlabs.volume, signal, sink => streamElevenSpeech(settings.elevenlabs, text, signal, limitedFetch, sink.mp3), onAudio, scope, timing)
-            // Only the chosen provider speaks: a failure is the step's error, no other voice replaces it.
-            : await speakEdgeSpeech(text, edge, signal, onAudio, scope, timing);
+            ? await streamAndPlay(settings.elevenlabs.volume, signal, sink => streamElevenSpeech(settings.elevenlabs, text, signal, limitedFetch, sink.mp3, sink.mark), onAudio, scope, timing)
+            : snapshot.speechProvider === 'deepgram'
+              ? await streamAndPlay(settings.deepgram.volume, signal, sink => streamDeepgramSpeech(settings.deepgram, text, signal, sink.pcm, undefined, sink.mark), onAudio, scope, timing)
+              // Only the chosen provider speaks: a failure is the step's error, no other voice replaces it.
+              : await speakEdgeSpeech(text, edge, signal, onAudio, scope, timing);
         console.info('[speech-timing] complete', {
           id: timing.id, provider, mode: 'stream',
           totalMs: Math.round(performance.now() - timing.startedAt), bytes: audio.size,

@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { defaultSettings, normalizeSettings, parseSettingsJson, resetGeneralSettings } from './config';
+import { normalizeDeepgramSettings } from './deepgram/settings';
+import { normalizeGeminiTranscriptionSettings } from './gemini-transcription/settings';
+import { normalizeGoogleCloudSettings } from './google-cloud/settings';
 import { appendScenarioCopy, appendScenarioFromTemplate, resetScenarioToTemplate, canResetScenarioToTemplate, isScenarioTemplate, scenarioTemplates, type ScenarioTemplateId } from './scenario';
 import { settingsForScenarioTrigger } from './scenario-runtime';
 import { walkScenarioSteps } from './scenario-tree';
@@ -150,6 +153,48 @@ describe('reset availability', () => {
     resetScenarioToTemplate(scenario);
     scenario.steps[1].parallelBranches = [[structuredClone(scenario.steps[1])]];
     expect(canResetScenarioToTemplate(scenario)).toBe(true);
+  });
+
+  it('preserves API keys and credentials across template reset and ignores them in reset availability', () => {
+    const settings = normalizeSettings(defaultSettings());
+    const speech = settings.scenarios.find(item => item.id === 'selected-text-speech-scenario')!;
+    const speakStep = speech.steps[1];
+    speakStep.speechProviders!.gemini.apiKey = 'gemini-tts-key';
+    speakStep.speechProviders!.elevenlabs.apiKey = 'eleven-tts-key';
+    speakStep.speechProviders!.deepgram.apiKey = 'deepgram-tts-key';
+    expect(canResetScenarioToTemplate(speech)).toBe(false);
+    speakStep.speechProvider = 'gemini';
+    speakStep.speechProviders!.gemini.model = 'gemini-2.5-flash-tts';
+    speakStep.speechProviders!.gemini.voice = 'Kore';
+    expect(canResetScenarioToTemplate(speech)).toBe(true);
+    expect(resetScenarioToTemplate(speech)).toBe(true);
+    expect(speech.steps[1].speechProvider).toBe('edge');
+    expect(speech.steps[1].speechProviders!.gemini).toMatchObject({ apiKey: 'gemini-tts-key', model: '', voice: '' });
+    expect(speech.steps[1].speechProviders!.elevenlabs.apiKey).toBe('eleven-tts-key');
+    expect(speech.steps[1].speechProviders!.deepgram.apiKey).toBe('deepgram-tts-key');
+    expect(canResetScenarioToTemplate(speech)).toBe(false);
+
+    const voice = settings.scenarios.find(item => item.id === 'voice-answer-scenario')!;
+    const transcribe = voice.steps[1].transcription!;
+    transcribe.apiKey = 'groq-key';
+    transcribe.deepgram = { ...normalizeDeepgramSettings(), apiKey: 'dg-stt-key' };
+    transcribe.geminiTranscription = { ...normalizeGeminiTranscriptionSettings(), apiKey: 'gem-stt-key' };
+    transcribe.googleCloud = { ...normalizeGoogleCloudSettings(), credentials: 'gc-creds', projectId: 'gc-proj' };
+    voice.steps[2].postprocessing!.apiKey = 'gem-post-key';
+    expect(canResetScenarioToTemplate(voice)).toBe(false);
+    transcribe.provider = 'deepgram';
+    transcribe.deepgram.model = 'nova-2';
+    voice.steps[2].postprocessing!.prompt = 'Другой промпт';
+    expect(canResetScenarioToTemplate(voice)).toBe(true);
+    expect(resetScenarioToTemplate(voice)).toBe(true);
+    expect(voice.steps[1].transcription!.provider).toBe('groq');
+    expect(voice.steps[1].transcription!.apiKey).toBe('groq-key');
+    expect(voice.steps[1].transcription!.deepgram).toMatchObject({ apiKey: 'dg-stt-key', model: 'nova-3' });
+    expect(voice.steps[1].transcription!.geminiTranscription!.apiKey).toBe('gem-stt-key');
+    expect(voice.steps[1].transcription!.googleCloud).toMatchObject({ credentials: 'gc-creds', projectId: 'gc-proj' });
+    expect(voice.steps[2].postprocessing!.apiKey).toBe('gem-post-key');
+    expect(voice.steps[2].postprocessing!.prompt).toBe(VOICE_ANSWER_PROMPT);
+    expect(canResetScenarioToTemplate(voice)).toBe(false);
   });
 });
 

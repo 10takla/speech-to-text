@@ -1,4 +1,5 @@
 import type { ProviderModel } from '../provider-models';
+import { secretInputRow } from '../secret-copy';
 import { fetchDeepgramCatalog } from './catalog';
 import {
   DEEPGRAM_LANGUAGES,
@@ -76,7 +77,7 @@ export function mountDeepgramEditor(
   key.placeholder = 'dg_...';
   key.required = true;
   key.setAttribute('aria-label', 'API ключ Deepgram');
-  keyField.field.append(key);
+  keyField.field.append(secretInputRow(key));
 
   // Row 2: Model (+ refresh button + model count/info), Language, Redact
   const mainGrid = document.createElement('div');

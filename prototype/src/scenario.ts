@@ -287,6 +287,75 @@ export function appendScenarioFromTemplate(scenarios: Scenario[], templateId: Sc
   return scenario;
 }
 
+function preserveStepCredentials(
+  restored: ScenarioStep,
+  previous?: Pick<ScenarioStep, 'transcription' | 'postprocessing' | 'speechProviders'>,
+): void {
+  if (!previous) return;
+  if (restored.transcription && previous.transcription) {
+    if (typeof previous.transcription.apiKey === 'string') restored.transcription.apiKey = previous.transcription.apiKey;
+    if (previous.transcription.deepgram && typeof previous.transcription.deepgram.apiKey === 'string') {
+      const defaults = normalizeDeepgramSettings();
+      if (previous.transcription.deepgram.apiKey !== defaults.apiKey) {
+        restored.transcription.deepgram = { ...defaults, apiKey: previous.transcription.deepgram.apiKey };
+      }
+    }
+    if (previous.transcription.geminiTranscription && typeof previous.transcription.geminiTranscription.apiKey === 'string') {
+      const defaults = normalizeGeminiTranscriptionSettings();
+      if (previous.transcription.geminiTranscription.apiKey !== defaults.apiKey) {
+        restored.transcription.geminiTranscription = { ...defaults, apiKey: previous.transcription.geminiTranscription.apiKey };
+      }
+    }
+    if (previous.transcription.googleCloud) {
+      const defaults = normalizeGoogleCloudSettings();
+      const credentials = typeof previous.transcription.googleCloud.credentials === 'string'
+        ? previous.transcription.googleCloud.credentials : defaults.credentials;
+      const projectId = typeof previous.transcription.googleCloud.projectId === 'string'
+        ? previous.transcription.googleCloud.projectId : defaults.projectId;
+      if (credentials !== defaults.credentials || projectId !== defaults.projectId) {
+        restored.transcription.googleCloud = { ...defaults, credentials, projectId };
+      }
+    }
+  }
+  if (restored.postprocessing && previous.postprocessing && typeof previous.postprocessing.apiKey === 'string') {
+    restored.postprocessing.apiKey = previous.postprocessing.apiKey;
+  }
+  if (restored.type === 'speak' && previous.speechProviders) {
+    const prev = normalizeSpeechProviders(previous.speechProviders);
+    const next = normalizeSpeechProviders(restored.speechProviders);
+    next.gemini.apiKey = prev.gemini.apiKey;
+    next.elevenlabs.apiKey = prev.elevenlabs.apiKey;
+    next.deepgram.apiKey = prev.deepgram.apiKey;
+    restored.speechProviders = next;
+  }
+}
+
+function stripStepCredentials(step: Omit<ScenarioStep, 'id' | 'parallelGroup' | 'parallelBranches'>) {
+  const { transcription, postprocessing, speechProviders, ...rest } = step;
+  const providers = step.type === 'speak' ? normalizeSpeechProviders(speechProviders) : undefined;
+  return {
+    ...rest,
+    ...(transcription ? {
+      transcription: {
+        ...transcription,
+        apiKey: '',
+        deepgram: { ...normalizeDeepgramSettings(transcription.deepgram), apiKey: '' },
+        geminiTranscription: { ...normalizeGeminiTranscriptionSettings(transcription.geminiTranscription), apiKey: '' },
+        googleCloud: { ...normalizeGoogleCloudSettings(transcription.googleCloud), credentials: '', projectId: '' },
+      },
+    } : {}),
+    ...(postprocessing ? { postprocessing: { ...postprocessing, apiKey: '' } } : {}),
+    ...(providers ? {
+      speechProviders: {
+        ...providers,
+        gemini: { ...providers.gemini, apiKey: '' },
+        elevenlabs: { ...providers.elevenlabs, apiKey: '' },
+        deepgram: { ...providers.deepgram, apiKey: '' },
+      },
+    } : {}),
+  };
+}
+
 export function resetScenarioToTemplate(scenario: Scenario): boolean {
   const template = scenarioTemplates().find(item => item.id === (scenario.templateId ?? scenario.id));
   if (!template) return false;
@@ -299,12 +368,18 @@ export function resetScenarioToTemplate(scenario: Scenario): boolean {
       const branches = step.parallelBranches?.map((lane, branchIndex) =>
         restoreSteps(lane, previous?.parallelBranches?.[branchIndex] ?? []));
       const id = previous?.id ?? crypto.randomUUID();
+      const previousCredentials = previous ? {
+        transcription: previous.transcription,
+        postprocessing: previous.postprocessing,
+        speechProviders: previous.speechProviders,
+      } : undefined;
       if (previous) {
         used.add(previous);
         // Existing controls and pipeline actions keep references to this step.
         Object.keys(previous).forEach(key => Reflect.deleteProperty(previous, key));
       }
       const restored = Object.assign(previous ?? {}, step, { id }) as ScenarioStep;
+      preserveStepCredentials(restored, previousCredentials);
       if (branches) restored.parallelBranches = branches;
       return restored;
     });
@@ -323,7 +398,7 @@ export function canResetScenarioToTemplate(scenario: Scenario): boolean {
       const groups = new Map<string, number>();
       return steps.map(({ id: _id, parallelGroup, parallelBranches, ...step }) => {
         if (parallelGroup && !groups.has(parallelGroup)) groups.set(parallelGroup, groups.size);
-        return { ...step, parallelGroup: parallelGroup ? groups.get(parallelGroup) : undefined,
+        return { ...stripStepCredentials(step), parallelGroup: parallelGroup ? groups.get(parallelGroup) : undefined,
           parallelBranches: parallelBranches?.length ? parallelBranches.map(normalizeLane) : undefined };
       });
     };

@@ -6,13 +6,11 @@ import { isAndroid } from './android-runtime';
 
 export function createScenarioList() {
   const expanded = new Set<string>();
-  let initialized = false;
   let renameId: string | undefined;
 
   return (root: HTMLElement, settings: AppSettings, save: (scenario?: Scenario, inline?: boolean, restored?: boolean) => void,
     renderBody: (body: HTMLElement, scenario: Scenario) => void,
     retainedCards = new Map<string, HTMLElement>()) => {
-    if (!initialized) { expanded.add(settings.activeScenarioId); initialized = true; }
     for (const scenario of settings.scenarios) {
       const retained = retainedCards.get(scenario.id);
       if (retained) continue;
@@ -135,7 +133,7 @@ export function createScenarioList() {
       if (scenario.templateId) {
         const reset = action('Восстановить исходный сценарий', 'reset', () => { void (async () => {
         if (!await confirmAction({ title: 'Восстановить исходный сценарий?',
-          message: `Шаги, триггеры и настройки сценария «${scenario.name}» будут заменены исходным шаблоном.`, confirmLabel: 'Восстановить' })) return;
+          message: `Шаги, триггеры и настройки сценария «${scenario.name}» будут заменены исходным шаблоном. Введённые API-ключи сохранятся.`, confirmLabel: 'Восстановить' })) return;
         resetScenarioToTemplate(scenario); expanded.add(scenario.id); save(scenario, false, true);
         })(); }, !canResetScenarioToTemplate(scenario));
         reset.dataset.resetScenarioId = scenario.id;

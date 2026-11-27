@@ -1,7 +1,7 @@
 import type { WheelEvent } from 'react';
 import { useEffect, useState } from 'react';
 import './speech-controls.scss';
-import { receivedEnd, saveSpeechRate, savedSpeechRate, seekBy, setSpeechRate, SPEECH_RATES, togglePause, useActiveSpeech, useSpeechLoading } from './speech-playback-control';
+import { receivedEnd, saveSpeechRate, savedSpeechRate, seekBy, setSpeechRate, SPEECH_RATES, togglePause, useActiveSpeech, useSpeechLoading, type SpeechAudio } from './speech-playback-control';
 
 const time = (seconds: number) => {
   const whole = Math.max(0, Math.floor(seconds));
@@ -14,7 +14,7 @@ export default function SpeechControls() {
 }
 
 /** The controls of a player element; without one (nothing has arrived yet) they wait disabled. */
-export function SpeechControlsView({ audio, loading = false }: { audio?: HTMLAudioElement | null; loading?: boolean }) {
+export function SpeechControlsView({ audio, loading = false }: { audio?: SpeechAudio | null; loading?: boolean }) {
   const [, refresh] = useState(0);
   useEffect(() => {
     if (!audio) return;

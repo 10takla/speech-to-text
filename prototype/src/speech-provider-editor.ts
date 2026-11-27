@@ -2,6 +2,7 @@ import type { ScenarioStep } from './scenario';
 import { normalizeSpeechProviders, speechConfigurationError } from './speech-provider-settings';
 import { fetchSpeechCatalog, fetchPiperDownloads, downloadPiperVoice, speechStreams, type SpeechCatalog, type SpeechVoice } from './speech-providers';
 import { fieldNote, formField, formGrid, modelPicker, playbackMode, refreshButton, setPanelStatus, setPlaybackMode, showField, type SpeechPanel } from './speech-panel';
+import { secretInputRow } from './secret-copy';
 
 const catalogs = new Map<string, { promise: Promise<SpeechCatalog>; loaded: number }>();
 
@@ -23,6 +24,24 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
   const inputs: { control: HTMLInputElement | HTMLSelectElement; valid: () => boolean }[] = [];
   const signature = () => provider === 'piper' ? all.piper.url : all[provider].apiKey.trim();
   let loadedSignature = '';
+  const modelVoices = () => {
+    const list = catalog?.voices ?? [];
+    return provider === 'deepgram' && all.deepgram.model
+      ? list.filter(voice => !voice.model || voice.model === all.deepgram.model)
+      : list;
+  };
+  let deepgramLanguage = '';
+  const visibleVoices = () => {
+    const list = modelVoices();
+    return provider === 'deepgram' && deepgramLanguage
+      ? list.filter(voice => voice.language === deepgramLanguage)
+      : list;
+  };
+  const voiceOptionLabel = (voice: SpeechVoice) => `${voice.name}${voice.language ? ` (${voice.language})` : ''}`;
+  const syncVoiceOptions = () => {
+    if (!catalog) return;
+    replaceOptions(voices, visibleVoices().map(voice => ({ ...voice, name: voiceOptionLabel(voice) })), config.voice);
+  };
   const setStatus = () => {
     if (!badge) {
       const summary = root.closest('details')?.querySelector(':scope > summary');
@@ -33,18 +52,20 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
       }
     }
     const problem = speechConfigurationError(provider, all);
+    const availableVoices = modelVoices();
     const selectedModel = catalog?.models.find(model => provider !== 'piper' && model.id === all[provider].model);
-    const selectedVoice = catalog?.voices.find(voice => voice.id === config.voice);
+    const selectedVoice = availableVoices.find(voice => voice.id === config.voice);
     const unavailable = catalog && (!selectedVoice || (provider !== 'piper' && !selectedModel));
     const message = loading ? 'Проверка…' : catalogError || problem || (unavailable ? 'Выбранная модель или голос недоступны.' : '');
     const ready = !message && catalog && loadedSignature === signature();
     const readyDetails = provider === 'piper' ? 'Голоса получены с локального сервера Piper. Озвучка не требует облачной квоты; синтез не запускался.'
+      : provider === 'deepgram' ? 'Ключ принят, модели и голоса получены без расхода баланса Deepgram. Синтез не запускался; баланс проверится при выполнении шага.'
       : 'Ключ принят, модели и голоса получены. Синтез не запускался; бесплатно в пределах квоты провайдера, остаток квоты проверится при выполнении шага.';
     const state = loading ? 'idle' : message ? 'error' : ready ? 'ready' : 'idle';
     setPanelStatus(panel, state, loading ? 'Проверка…' : message ? 'Ошибка' : ready ? (provider === 'piper' ? 'Голоса получены' : 'Ключ и модель проверены') : 'Не проверен',
       message || (ready ? `${readyDetails} ${catalog!.notice ?? ''}`.trim() : 'Не проверен.'));
     if (modelNote) modelNote.textContent = catalog && loadedSignature === signature() && provider !== 'piper' ? `Моделей: ${catalog.models.length}` : '';
-    voiceNote.textContent = catalog && loadedSignature === signature() ? `Голосов: ${catalog.voices.length}` : '';
+    voiceNote.textContent = catalog && loadedSignature === signature() ? `Голосов: ${availableVoices.length}` : '';
     if (badge) {
       badge.textContent = loading ? 'Проверка…' : message ? 'Не готов' : ready ? 'Параметры проверены' : 'Не проверен';
       badge.className = `speech-provider-readiness status-pill status-pill--${state}`;
@@ -59,7 +80,7 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
     control.autocomplete = 'off'; control.spellcheck = false;
     if (required) { control.required = true; inputs.push({ control, valid: () => !!control.value.trim() }); }
     control.addEventListener('input', () => { update(control.value); save(); setStatus(); });
-    formField(grid, title, control, required); return control;
+    formField(grid, title, type === 'password' ? secretInputRow(control) : control, required); return control;
   };
   const number = (grid: HTMLElement, title: string, value: number | undefined, min: number, max: number, increment: number, update: (value?: number) => void) => {
     const control = document.createElement('input'); control.type = 'number'; control.value = value === undefined ? '' : String(value);
@@ -74,7 +95,7 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
     const control = document.createElement('select');
     control.required = true;
     inputs.push({ control, valid: () => !!control.value && (control === voices
-      ? !!catalog?.voices.some(voice => voice.id === control.value) : !!catalog?.models.some(model => model.id === control.value)) });
+      ? !!modelVoices().some(voice => voice.id === control.value) : !!catalog?.models.some(model => model.id === control.value)) });
     control.add(new Option(value || 'Выберите…', value));
     control.addEventListener('change', () => { update(control.value); save(); refreshDependent(); setStatus(); });
     // The lists come from the API, so each one can be reloaded in place.
@@ -104,7 +125,17 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
     clearTimeout(timer); timer = setTimeout(() => { if (root.isConnected) void load(); }, 600);
   });
   const grid = formGrid(root);
-  const model = provider === 'piper' ? undefined : picker(grid, 'Модель', all[provider].model, value => { all[provider].model = value; });
+  const model = provider === 'piper' ? undefined : picker(grid, 'Модель', all[provider].model, value => {
+    all[provider].model = value;
+    if (provider === 'deepgram') {
+      deepgramLanguage = '';
+      const available = modelVoices();
+      if (available.length && !available.some(item => item.id === config.voice)) {
+        config.voice = available[0].id;
+      }
+      syncVoiceOptions();
+    }
+  });
   const models = model?.control;
   const modelNote = model && fieldNote(model.field);
   const voice = picker(grid, 'Голос', config.voice, value => { config.voice = value; if (provider === 'piper') all.piper.speakerId = undefined; });
@@ -113,10 +144,13 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
   // Playback mode depends on the configuration (Gemini: on the model), so it sits next to the model.
   const mode = playbackMode(model?.field ?? voice.field, speechStreams(step));
   const dependent = document.createElement('div'); dependent.style.display = 'contents'; grid.append(dependent);
+  let styleField: HTMLElement, boostField: HTMLElement;
+  let deepgramSpeedField: HTMLElement, deepgramSpeedInput: HTMLInputElement;
+  let deepgramExpressivityField: HTMLElement, deepgramNormalizeField: HTMLElement;
   const refreshDependent = () => {
     dependent.replaceChildren();
     const selectedModel = catalog?.models.find(item => provider !== 'piper' && item.id === all[provider].model);
-    const selectedVoice = catalog?.voices.find(item => item.id === config.voice);
+    const selectedVoice = modelVoices().find(item => item.id === config.voice);
     if (provider === 'piper' && (selectedVoice?.speakers?.length ?? 0) > 1) {
       const speaker = document.createElement('select');
       speaker.add(new Option('По умолчанию', ''));
@@ -136,8 +170,48 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
         all.elevenlabs.canUseStyle = !!selectedModel.style; all.elevenlabs.canUseSpeakerBoost = !!selectedModel.speakerBoost; save();
       }
     }
+    if (provider === 'deepgram') {
+      const available = modelVoices();
+      const languages = [...new Set(available.map(item => item.language).filter((value): value is string => !!value))];
+      if (deepgramLanguage && !languages.includes(deepgramLanguage)) deepgramLanguage = '';
+      if (languages.length > 1) {
+        const language = document.createElement('select');
+        const names = new Intl.DisplayNames(['ru'], { type: 'language' });
+        language.add(new Option('Все языки', ''));
+        languages.forEach(code => {
+          let label = code;
+          try { label = `${names.of(code) || code} (${code})`; } catch { /* Preserve unfamiliar locale tag. */ }
+          language.add(new Option(label, code));
+        });
+        language.value = deepgramLanguage;
+        language.addEventListener('change', () => {
+          deepgramLanguage = language.value;
+          const filtered = visibleVoices();
+          if (deepgramLanguage && filtered.length && !filtered.some(item => item.id === config.voice)) {
+            config.voice = filtered[0].id;
+            save();
+          }
+          syncVoiceOptions();
+          setStatus();
+        });
+        formField(dependent, 'Язык голоса', language);
+      }
+      const isFlux = all.deepgram.model === 'flux' || (!all.deepgram.model && all.deepgram.voice.startsWith('flux-'));
+      const hasSpeed = isFlux || all.deepgram.model === 'aura-2';
+      showField(deepgramSpeedField, hasSpeed);
+      if (hasSpeed) {
+        const minSpeed = isFlux ? 0.5 : 0.7;
+        deepgramSpeedInput.min = String(minSpeed);
+        if (all.deepgram.speed < minSpeed) {
+          all.deepgram.speed = minSpeed;
+          deepgramSpeedInput.value = String(minSpeed);
+          save();
+        }
+      }
+      showField(deepgramExpressivityField, isFlux);
+      showField(deepgramNormalizeField, isFlux);
+    }
   };
-  let styleField: HTMLElement, boostField: HTMLElement;
   if (provider === 'gemini') {
     // Same prompt field as in transcription: label above, grows with the text, resizable.
     const style = document.createElement('textarea'); style.className = 'prompt-input'; style.value = all.gemini.style; style.rows = 3;
@@ -154,6 +228,32 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
     boost.addEventListener('change', () => { all.elevenlabs.speakerBoost = boost.checked; save(); });
     boostField = formField(grid, 'Усиление сходства', boost);
     showField(styleField, false); showField(boostField, false);
+  } else if (provider === 'deepgram') {
+    deepgramSpeedField = number(grid, 'Скорость', all.deepgram.speed, .5, 1.5, .05, value => {
+      if (value !== undefined) all.deepgram.speed = Math.round(value * 20) / 20;
+    });
+    deepgramSpeedInput = deepgramSpeedField.querySelector('input')!;
+    const expressivity = document.createElement('select');
+    for (const [value, label] of [
+      ['-2', '-2 · очень спокойно'],
+      ['-1', '-1 · сдержанно'],
+      ['0', '0 · обычно'],
+      ['1', '+1 · выразительнее'],
+      ['2', '+2 · максимально выразительно'],
+    ] as const) {
+      expressivity.add(new Option(label, value));
+    }
+    expressivity.value = String(all.deepgram.expressivity);
+    expressivity.addEventListener('change', () => { all.deepgram.expressivity = Number(expressivity.value) || 0; save(); });
+    deepgramExpressivityField = formField(grid, 'Выразительность', expressivity);
+    const normalize = document.createElement('input');
+    normalize.type = 'checkbox';
+    normalize.checked = all.deepgram.normalizeVolume;
+    normalize.addEventListener('change', () => { all.deepgram.normalizeVolume = normalize.checked; save(); });
+    deepgramNormalizeField = formField(grid, 'Нормализация громкости', normalize);
+    showField(deepgramSpeedField, false);
+    showField(deepgramExpressivityField, false);
+    showField(deepgramNormalizeField, false);
   } else {
     number(grid, 'Длительность речи', all.piper.lengthScale, .1, 5, .1, value => { all.piper.lengthScale = value; });
     number(grid, 'Вариативность', all.piper.noiseScale, 0, 2, .05, value => { all.piper.noiseScale = value; });
@@ -177,10 +277,11 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
       catalog = result; loadedSignature = requested;
       let changed = false;
       if (provider !== 'piper' && !all[provider].model && result.models.length) { all[provider].model = result.models[0].id; changed = true; }
-      if (!config.voice && result.voices.length) { config.voice = result.voices[0].id; changed = true; }
+      const available = modelVoices();
+      if (!config.voice && available.length) { config.voice = available[0].id; changed = true; }
       if (models && provider !== 'piper') replaceOptions(models, result.models, all[provider].model);
-      replaceOptions(voices, result.voices.map(voice => ({ ...voice, name: `${voice.name}${voice.language ? ` (${voice.language})` : ''}` })), config.voice);
       refreshDependent();
+      syncVoiceOptions();
       if (changed) save();
     } catch (error) {
       if (id === generation && root.isConnected) catalogError = error instanceof Error ? error.message : String(error);
@@ -188,7 +289,9 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
       if (id === generation) { loading = false; setBusy(false); setStatus(); }
     }
   };
-  test.title = 'Обновить модели и голоса и проверить ключ без синтеза. Запрос может учитываться в квоте API.';
+  test.title = provider === 'deepgram'
+    ? 'Обновить модели и голоса и проверить ключ без синтеза и без расхода баланса Deepgram.'
+    : 'Обновить модели и голоса и проверить ключ без синтеза. Запрос может учитываться в квоте API.';
   test.onclick = () => { void load(true); };
   if (provider === 'piper') {
     const setup = document.createElement('details'), summary = document.createElement('summary'); summary.textContent = 'Подключение Piper'; setup.append(summary);
@@ -232,5 +335,5 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
     })(); });
     download.append(languages, list, loadVoices, downloadButton, message); root.append(download);
   }
-  queueMicrotask(() => { setStatus(); if (root.isConnected) void load(); });
+  queueMicrotask(() => { refreshDependent(); setStatus(); if (root.isConnected) void load(); });
 }

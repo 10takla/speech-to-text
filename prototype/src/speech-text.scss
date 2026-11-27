@@ -41,8 +41,13 @@
   pointer-events: auto;
   cursor: pointer;
 
-  // The track can be clicked: it thickens under the cursor.
-  &:hover { height: 6px; margin-top: -1px; }
+  // The track can be clicked: every wrapped line of the hovered sentence thickens and brightens together.
+  &:hover,
+  &.speech-bar--hovered {
+    height: 6px;
+    margin-top: -1px;
+    filter: brightness(1.2);
+  }
 }
 
 @keyframes speech-track-loading {

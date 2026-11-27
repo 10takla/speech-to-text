@@ -1,13 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createStep } from './scenario';
-import { normalizeSpeechProviders } from './speech-provider-settings';
+import { normalizeSpeechProviders, speechConfigurationError } from './speech-provider-settings';
 import { audioFromBase64, fetchSpeechCatalog, parsePiperVoices, speechStreams, streamElevenSpeech, streamGeminiSpeech, synthesizeProviderSpeech } from './speech-providers';
+import { deepgramSpeakUrl, splitDeepgramSpeakChunks, streamDeepgramSpeech } from './deepgram/speech';
 
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 const options = () => {
   const value = normalizeSpeechProviders();
   value.gemini = { apiKey: 'test-google', model: 'gemini-3.8-flash-tts', voice: 'Kore', style: 'спокойно', volume: .4 };
   value.elevenlabs = { ...value.elevenlabs, apiKey: 'test-eleven', model: 'eleven_multilingual_v2', voice: 'voice-1' };
+  value.deepgram = { apiKey: 'test-deepgram', model: 'flux', voice: 'flux-olga-ru', speed: 1, expressivity: 0, normalizeVolume: true, volume: 1 };
   value.piper = { ...value.piper, voice: 'ru_RU-test-medium', speakerId: 2, lengthScale: 1.2, noiseScale: 0, noiseWScale: .8 };
   return value;
 };
@@ -59,6 +61,39 @@ describe('speech provider discovery', () => {
     expect(piper).toHaveBeenCalledWith('http://127.0.0.1:5000', 'voices', undefined, expect.any(AbortSignal));
     expect(catalog.voices[0].speakers?.[2]).toEqual({ id: 2, name: 'Ирина' });
     expect(parsePiperVoices(null)).toEqual([]);
+  });
+
+  it('verifies Deepgram key and discovers TTS models without spending credits, supplementing documented Flux voices', async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response({}, 404))
+      .mockResolvedValueOnce(response({ projects: [{ project_id: 'p1' }] }))
+      .mockResolvedValueOnce(response({
+        tts: [
+          { name: 'Thalia', canonical_name: 'aura-2-thalia-en', architecture: 'aura-2', languages: ['en'], metadata: { accent: 'US', tags: ['feminine'] } },
+          { name: 'Asteria', canonical_name: 'aura-asteria-en', architecture: 'aura', languages: ['en'], metadata: { tags: ['feminine'] } },
+        ],
+      }));
+    const catalog = await fetchSpeechCatalog('deepgram', options(), undefined, fetcher);
+    expect(catalog.models.map(model => model.id)).toEqual(['flux', 'aura-2', 'aura']);
+    expect(catalog.voices.some(voice => voice.id === 'flux-olga-ru' && voice.model === 'flux')).toBe(true);
+    expect(catalog.voices.some(voice => voice.id === 'aura-2-thalia-en' && voice.model === 'aura-2')).toBe(true);
+    expect(catalog.notice).toContain('Flux TTS');
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://api.deepgram.com/v1/auth/token',
+      'https://api.deepgram.com/v1/projects',
+      'https://api.deepgram.com/v1/models',
+    ]);
+    for (const [url, init] of fetcher.mock.calls) {
+      expect(String(url)).not.toContain('test-deepgram');
+      expect((init?.headers as Record<string, string>)?.Authorization).toBe('Token test-deepgram');
+      expect(init?.method).toBe('GET');
+    }
+  });
+
+  it('rejects invalid Deepgram key without masking failure', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response({ err_msg: 'Invalid credentials' }, 401));
+    await expect(fetchSpeechCatalog('deepgram', options(), undefined, fetcher)).rejects.toThrow('неверный API-ключ');
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -163,13 +198,30 @@ describe('streamed speech', () => {
       .rejects.toThrow('quota');
   });
 
-  it('reads ElevenLabs MP3 from the stream endpoint', async () => {
-    const fetcher = vi.fn(async () => chunked('mp3-bytes', 4));
+  it('streams ElevenLabs MP3 and word/sentence marks from stream/with-timestamps', async () => {
+    const align = (text: string, start: number, step = 0.1) => ({
+      characters: [...text],
+      character_start_times_seconds: [...text].map((_, i) => +(start + i * step).toFixed(3)),
+      character_end_times_seconds: [...text].map((_, i) => +(start + (i + 1) * step).toFixed(3)),
+    });
+    const line = (audio: string, alignment: ReturnType<typeof align> | null) => `${JSON.stringify({ audio_base64: btoa(audio), alignment })}\n`;
+    const body = line('mp3-', align('Цена 3.14. При', 0))
+      + line('next', align('вет, мир!', 1.4))
+      + line('tail', null);
+    const fetcher = vi.fn(async () => chunked(body, 11));
     const chunks: number[] = [];
-    const audio = await streamElevenSpeech(options().elevenlabs, 'Текст', undefined, fetcher as unknown as typeof fetch, chunk => chunks.push(chunk.length));
-    expect(String((fetcher.mock.calls[0] as unknown[])[0])).toContain('/v1/text-to-speech/voice-1/stream?');
-    expect(chunks).toEqual([4, 4, 1]);
+    const marks: { kind: string; text: string; from: number; to: number }[] = [];
+    const audio = await streamElevenSpeech(options().elevenlabs, 'Цена 3.14. Привет, мир!', undefined,
+      fetcher as unknown as typeof fetch, chunk => chunks.push(chunk.length), mark => marks.push(mark));
+    expect(String((fetcher.mock.calls[0] as unknown[])[0])).toContain('/v1/text-to-speech/voice-1/stream/with-timestamps?output_format=mp3_44100_128');
+    expect(chunks).toEqual([4, 4, 4]);
     expect(audio.type).toBe('audio/mpeg');
+    expect(await audio.text()).toBe('mp3-nexttail');
+    expect(marks.filter(mark => mark.kind === 'SentenceBoundary')).toEqual([
+      { kind: 'SentenceBoundary', text: 'Цена 3.14.', from: 0, to: 1 },
+      { kind: 'SentenceBoundary', text: 'Привет, мир!', from: 1.1, to: 2.3 },
+    ]);
+    expect(marks.filter(mark => mark.kind === 'WordBoundary').map(mark => mark.text)).toEqual(['Цена', '3.14', 'Привет', 'мир']);
   });
 
   it('plays Gemini 3.8 audio from Interactions API step.delta events', async () => {
@@ -187,11 +239,118 @@ data: ${JSON.stringify(body)}
     expect(pieces).toEqual([[1, 2]]);
   });
 
-  it('streams Gemini 3.x, not 2.5', () => {
+  it('streams Gemini 3.x and Deepgram, not Gemini 2.5 or Piper', () => {
     const step = (model: string) => ({ speechProvider: 'gemini' as const, speechProviders: { ...options(), gemini: { ...options().gemini, model } } });
     expect(speechStreams(step('gemini-3.1-flash-tts-preview'))).toBe(true);
     expect(speechStreams(step('gemini-2.5-flash-preview-tts'))).toBe(false);
     expect(speechStreams(step('gemini-3.8-flash-tts'))).toBe(true);
+    expect(speechStreams({ speechProvider: 'deepgram', speechProviders: options() })).toBe(true);
     expect(speechStreams({ speechProvider: 'piper' })).toBe(false);
+  });
+
+  it('builds Deepgram WebSocket URLs for Flux and Aura with only supported parameters', () => {
+    const fluxUrl = deepgramSpeakUrl({ apiKey: 'k', model: 'flux', voice: 'flux-olga-ru', speed: 1.25, expressivity: 2, normalizeVolume: false, volume: 1 });
+    expect(fluxUrl).toBe('wss://api.deepgram.com/v2/speak?model=flux-olga-ru&encoding=linear16&sample_rate=24000&speed=1.25&expressivity=2&normalize_volume=false');
+    const aura2Url = deepgramSpeakUrl({ apiKey: 'k', model: 'aura-2', voice: 'aura-2-thalia-en', speed: 0.5, expressivity: 2, normalizeVolume: false, volume: 1 });
+    expect(aura2Url).toBe('wss://api.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=linear16&sample_rate=24000&speed=0.7');
+    const aura1Url = deepgramSpeakUrl({ apiKey: 'k', model: 'aura', voice: 'aura-asteria-en', speed: 1.2, expressivity: 2, normalizeVolume: false, volume: 1 });
+    expect(aura1Url).toBe('wss://api.deepgram.com/v1/speak?model=aura-asteria-en&encoding=linear16&sample_rate=24000');
+  });
+
+  it('streams Deepgram Flux PCM over WebSocket and waits for SpeechMetadata after trailing audio', async () => {
+    const sent: string[] = [];
+    let openedUrl = '';
+    let openedProtocols: string[] = [];
+    const fakeSocketFactory = (url: string, protocols: string[]) => {
+      openedUrl = url;
+      openedProtocols = protocols;
+      const socket = {
+        binaryType: 'blob',
+        readyState: 1,
+        onopen: null as ((event: Event) => void) | null,
+        onmessage: null as ((event: MessageEvent) => void) | null,
+        onerror: null as ((event: Event) => void) | null,
+        onclose: null as ((event: CloseEvent) => void) | null,
+        send: (payload: string) => {
+          sent.push(payload);
+          if (payload === JSON.stringify({ type: 'Flush' })) {
+            queueMicrotask(() => {
+              socket.onmessage?.({ data: new Uint8Array([1, 2, 3, 4]).buffer } as MessageEvent);
+              socket.onmessage?.({ data: JSON.stringify({ type: 'Flushed' }) } as MessageEvent);
+              // Flux can send trailing PCM after Flushed before SpeechMetadata.
+              socket.onmessage?.({ data: new Uint8Array([5, 6]).buffer } as MessageEvent);
+              socket.onmessage?.({ data: JSON.stringify({ type: 'SpeechMetadata' }) } as MessageEvent);
+            });
+          }
+        },
+        close: () => { socket.readyState = 3; },
+      };
+      queueMicrotask(() => socket.onopen?.(new Event('open')));
+      return socket as unknown as WebSocket;
+    };
+    const pieces: number[][] = [];
+    const blob = await streamDeepgramSpeech(options().deepgram, 'Привет, мир!', undefined, (chunk, rate) => {
+      expect(rate).toBe(24000);
+      pieces.push([...chunk]);
+    }, fakeSocketFactory);
+    expect(openedUrl).toContain('wss://api.deepgram.com/v2/speak?');
+    expect(openedProtocols).toEqual(['token', 'test-deepgram']);
+    expect(sent).toEqual([
+      JSON.stringify({ type: 'Speak', text: 'Привет, мир!' }),
+      JSON.stringify({ type: 'Flush' }),
+      JSON.stringify({ type: 'Close' }),
+    ]);
+    expect(pieces).toEqual([[1, 2, 3, 4], [5, 6]]);
+    expect(blob.type).toBe('audio/wav');
+    expect(blob.size).toBe(44 + 6);
+  });
+
+  it('completes Deepgram Aura turns on Flushed and splits long text preserving whitespace', async () => {
+    const longText = `${'Первое предложение. '.repeat(90)}Конец.`;
+    const chunks = splitDeepgramSpeakChunks(longText, 500);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every(chunk => chunk.length <= 500)).toBe(true);
+    expect(chunks.join('')).toBe(longText);
+
+    const sent: string[] = [];
+    const fakeSocketFactory = () => {
+      const socket = {
+        binaryType: 'blob',
+        readyState: 1,
+        onopen: null as ((event: Event) => void) | null,
+        onmessage: null as ((event: MessageEvent) => void) | null,
+        onerror: null as ((event: Event) => void) | null,
+        onclose: null as ((event: CloseEvent) => void) | null,
+        send: (payload: string) => {
+          sent.push(payload);
+          if (payload === JSON.stringify({ type: 'Flush' })) {
+            queueMicrotask(() => {
+              socket.onmessage?.({ data: new Uint8Array([9, 10]).buffer } as MessageEvent);
+              socket.onmessage?.({ data: JSON.stringify({ type: 'Flushed' }) } as MessageEvent);
+            });
+          }
+        },
+        close: () => { socket.readyState = 3; },
+      };
+      queueMicrotask(() => socket.onopen?.(new Event('open')));
+      return socket as unknown as WebSocket;
+    };
+    const aura = { ...options().deepgram, model: 'aura-2', voice: 'aura-2-thalia-en' };
+    const blob = await streamDeepgramSpeech(aura, 'Hello', undefined, () => {}, fakeSocketFactory);
+    expect(sent).toEqual([
+      JSON.stringify({ type: 'Speak', text: 'Hello' }),
+      JSON.stringify({ type: 'Flush' }),
+      JSON.stringify({ type: 'Close' }),
+    ]);
+    expect(blob.size).toBe(44 + 2);
+  });
+
+  it('validates Deepgram required settings and Flux/Aura voice compatibility', () => {
+    const cfg = options();
+    expect(speechConfigurationError('deepgram', cfg)).toBeNull();
+    cfg.deepgram.voice = 'aura-2-thalia-en';
+    expect(speechConfigurationError('deepgram', cfg)).toContain('Flux');
+    cfg.deepgram.apiKey = '';
+    expect(speechConfigurationError('deepgram', cfg)).toContain('Deepgram');
   });
 });

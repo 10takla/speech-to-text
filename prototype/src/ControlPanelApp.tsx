@@ -1,7 +1,43 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import './control-panel.scss';
 import { observeScenarioProgress } from './scenario-progress';
 import { observePanelColumns } from './panel-columns/layout';
+import { copySecretValue } from './secret-copy';
+
+function SecretCopyButton({ targetId }: { targetId: string }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timerRef.current), []);
+  const handleCopy = () => {
+    const input = document.getElementById(targetId) as HTMLInputElement | null;
+    if (!input?.value) return;
+    void copySecretValue(input.value).then(ok => {
+      if (!ok) return;
+      setCopied(true);
+      clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1400);
+    });
+  };
+  const label = copied ? 'Скопировано' : 'Скопировать токен';
+  return (
+    <button
+      className="btn secondary secret-copy-btn"
+      type="button"
+      title={label}
+      aria-label={label}
+      data-copied={copied ? 'true' : undefined}
+      onClick={handleCopy}
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none"
+        stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        {copied ? <path d="m5 12 4 4L19 6" /> : <>
+          <rect x="8" y="8" width="13" height="13" rx="2" />
+          <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
+        </>}
+      </svg>
+    </button>
+  );
+}
 
 export default function ControlPanelApp() {
   useEffect(() => observePanelColumns(document.querySelector<HTMLElement>('.cp-main')!), []);
@@ -103,7 +139,10 @@ export default function ControlPanelApp() {
             </div>
             <div className="form-field form-field--important" id="groq-api-key-field">
               <label htmlFor="api-key">API ключ: <span className="req-marker" title="Обязательная настройка">*</span></label>
-              <input type="password" id="api-key" placeholder="gsk_..." />
+              <div className="secret-input-row">
+                <input type="password" id="api-key" placeholder="gsk_..." />
+                <SecretCopyButton targetId="api-key" />
+              </div>
             </div>
           </div>
 
@@ -192,7 +231,10 @@ export default function ControlPanelApp() {
             </div>
             <div className="form-field form-field--important" id="gemini-api-key-field">
               <label htmlFor="gemini-api-key">Gemini API ключ: <span className="req-marker" title="Обязательная настройка">*</span></label>
-              <input type="password" id="gemini-api-key" placeholder="AIzaSy..." />
+              <div className="secret-input-row">
+                <input type="password" id="gemini-api-key" placeholder="AIzaSy..." />
+                <SecretCopyButton targetId="gemini-api-key" />
+              </div>
             </div>
           </div>
           <div id="gemini-specific-block" className="form-grid--spaced">
