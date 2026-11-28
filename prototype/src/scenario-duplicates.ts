@@ -48,6 +48,7 @@ function significantSettings(step: ScenarioStep, defaults: ScenarioStepSettingsD
   const settings = normalizeSpeechProviders(step.speechProviders);
   if (provider === 'edge') return { provider, settings: settings.edge };
   if (provider === 'piper') return { provider, ...settings.piper, url: settings.piper.url.replace(/\/+$/, '') };
+  if (provider === 'supertonic') return { provider, ...settings.supertonic, url: settings.supertonic.url.replace(/\/+$/, '') };
   if (provider === 'gemini') {
     const { apiKey: _key, ...options } = settings.gemini;
     return { provider, ...options };

@@ -22,7 +22,7 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
   const refreshButtons: HTMLButtonElement[] = [];
   const setBusy = (busy: boolean) => { refreshButtons.forEach(button => { button.disabled = busy; }); test.disabled = busy; };
   const inputs: { control: HTMLInputElement | HTMLSelectElement; valid: () => boolean }[] = [];
-  const signature = () => provider === 'piper' ? all.piper.url : all[provider].apiKey.trim();
+  const signature = () => provider === 'piper' ? all.piper.url : provider === 'supertonic' ? all.supertonic.url : all[provider].apiKey.trim();
   let loadedSignature = '';
   const modelVoices = () => {
     const list = catalog?.voices ?? [];
@@ -53,18 +53,19 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
     }
     const problem = speechConfigurationError(provider, all);
     const availableVoices = modelVoices();
-    const selectedModel = catalog?.models.find(model => provider !== 'piper' && model.id === all[provider].model);
+    const selectedModel = catalog?.models.find(model => provider !== 'piper' && provider !== 'supertonic' && model.id === all[provider].model);
     const selectedVoice = availableVoices.find(voice => voice.id === config.voice);
-    const unavailable = catalog && (!selectedVoice || (provider !== 'piper' && !selectedModel));
+    const unavailable = catalog && (!selectedVoice || (provider !== 'piper' && provider !== 'supertonic' && !selectedModel));
     const message = loading ? 'Проверка…' : catalogError || problem || (unavailable ? 'Выбранная модель или голос недоступны.' : '');
     const ready = !message && catalog && loadedSignature === signature();
     const readyDetails = provider === 'piper' ? 'Голоса получены с локального сервера Piper. Озвучка не требует облачной квоты; синтез не запускался.'
+      : provider === 'supertonic' ? 'Голоса получены с локального сервера Supertonic 3. Озвучка работает локально на CPU; синтез не запускался.'
       : provider === 'deepgram' ? 'Ключ принят, модели и голоса получены без расхода баланса Deepgram. Синтез не запускался; баланс проверится при выполнении шага.'
       : 'Ключ принят, модели и голоса получены. Синтез не запускался; бесплатно в пределах квоты провайдера, остаток квоты проверится при выполнении шага.';
     const state = loading ? 'idle' : message ? 'error' : ready ? 'ready' : 'idle';
-    setPanelStatus(panel, state, loading ? 'Проверка…' : message ? 'Ошибка' : ready ? (provider === 'piper' ? 'Голоса получены' : 'Ключ и модель проверены') : 'Не проверен',
+    setPanelStatus(panel, state, loading ? 'Проверка…' : message ? 'Ошибка' : ready ? (provider === 'piper' || provider === 'supertonic' ? 'Голоса получены' : 'Ключ и модель проверены') : 'Не проверен',
       message || (ready ? `${readyDetails} ${catalog!.notice ?? ''}`.trim() : 'Не проверен.'));
-    if (modelNote) modelNote.textContent = catalog && loadedSignature === signature() && provider !== 'piper' ? `Моделей: ${catalog.models.length}` : '';
+    if (modelNote) modelNote.textContent = catalog && loadedSignature === signature() && provider !== 'piper' && provider !== 'supertonic' ? `Моделей: ${catalog.models.length}` : '';
     voiceNote.textContent = catalog && loadedSignature === signature() ? `Голосов: ${availableVoices.length}` : '';
     if (badge) {
       badge.textContent = loading ? 'Проверка…' : message ? 'Не готов' : ready ? 'Параметры проверены' : 'Не проверен';
@@ -118,14 +119,17 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
   // The key sits next to the provider, as in the transcription card.
   const key = provider === 'piper'
     ? input(panel.grid, 'Адрес Piper', all.piper.url, value => { all.piper.url = value; }, 'url', true)
-    : input(panel.grid, 'API-ключ', all[provider].apiKey, value => { all[provider].apiKey = value; }, 'password', true);
+    : provider === 'supertonic'
+      ? input(panel.grid, 'Адрес Supertonic', all.supertonic.url, value => { all.supertonic.url = value; }, 'url', true)
+      : input(panel.grid, 'API-ключ', all[provider].apiKey, value => { all[provider].apiKey = value; }, 'password', true);
+  if (provider === 'supertonic') key.placeholder = 'http://127.0.0.1:7788';
   key.addEventListener('input', () => {
     generation++; loading = false; setBusy(false);
     catalog = undefined; catalogError = ''; loadedSignature = ''; setStatus();
     clearTimeout(timer); timer = setTimeout(() => { if (root.isConnected) void load(); }, 600);
   });
   const grid = formGrid(root);
-  const model = provider === 'piper' ? undefined : picker(grid, 'Модель', all[provider].model, value => {
+  const model = provider === 'piper' || provider === 'supertonic' ? undefined : picker(grid, 'Модель', all[provider].model, value => {
     all[provider].model = value;
     if (provider === 'deepgram') {
       deepgramLanguage = '';
@@ -149,7 +153,7 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
   let deepgramExpressivityField: HTMLElement, deepgramNormalizeField: HTMLElement;
   const refreshDependent = () => {
     dependent.replaceChildren();
-    const selectedModel = catalog?.models.find(item => provider !== 'piper' && item.id === all[provider].model);
+    const selectedModel = catalog?.models.find(item => provider !== 'piper' && provider !== 'supertonic' && item.id === all[provider].model);
     const selectedVoice = modelVoices().find(item => item.id === config.voice);
     if (provider === 'piper' && (selectedVoice?.speakers?.length ?? 0) > 1) {
       const speaker = document.createElement('select');
@@ -254,6 +258,25 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
     showField(deepgramSpeedField, false);
     showField(deepgramExpressivityField, false);
     showField(deepgramNormalizeField, false);
+  } else if (provider === 'supertonic') {
+    const language = document.createElement('select');
+    for (const [value, label] of [
+      ['', 'Авто (ru / en / na)'],
+      ['ru', 'Русский (ru)'],
+      ['en', 'English (en)'],
+      ['na', 'Смешанный (na)'],
+    ] as const) {
+      language.add(new Option(label, value));
+    }
+    language.value = all.supertonic.lang;
+    language.addEventListener('change', () => { all.supertonic.lang = language.value; save(); });
+    formField(grid, 'Язык', language);
+    number(grid, 'Скорость', all.supertonic.speed, .7, 2, .05, value => {
+      if (value !== undefined) all.supertonic.speed = Math.round(value * 20) / 20;
+    });
+    number(grid, 'Шаги диффузии', all.supertonic.steps, 1, 100, 1, value => {
+      all.supertonic.steps = value === undefined ? undefined : Math.round(value);
+    });
   } else {
     number(grid, 'Длительность речи', all.piper.lengthScale, .1, 5, .1, value => { all.piper.lengthScale = value; });
     number(grid, 'Вариативность', all.piper.noiseScale, 0, 2, .05, value => { all.piper.noiseScale = value; });
@@ -276,10 +299,10 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
       if (id !== generation || requested !== signature() || !root.isConnected) return;
       catalog = result; loadedSignature = requested;
       let changed = false;
-      if (provider !== 'piper' && !all[provider].model && result.models.length) { all[provider].model = result.models[0].id; changed = true; }
+      if (provider !== 'piper' && provider !== 'supertonic' && !all[provider].model && result.models.length) { all[provider].model = result.models[0].id; changed = true; }
       const available = modelVoices();
       if (!config.voice && available.length) { config.voice = available[0].id; changed = true; }
-      if (models && provider !== 'piper') replaceOptions(models, result.models, all[provider].model);
+      if (models && provider !== 'piper' && provider !== 'supertonic') replaceOptions(models, result.models, all[provider].model);
       refreshDependent();
       syncVoiceOptions();
       if (changed) save();
@@ -289,10 +312,19 @@ export function mountExternalSpeechSettings(panel: SpeechPanel, step: ScenarioSt
       if (id === generation) { loading = false; setBusy(false); setStatus(); }
     }
   };
-  test.title = provider === 'deepgram'
-    ? 'Обновить модели и голоса и проверить ключ без синтеза и без расхода баланса Deepgram.'
-    : 'Обновить модели и голоса и проверить ключ без синтеза. Запрос может учитываться в квоте API.';
+  test.title = provider === 'supertonic'
+    ? 'Проверить подключение к локальному серверу Supertonic и обновить список голосов без синтеза.'
+    : provider === 'deepgram'
+      ? 'Обновить модели и голоса и проверить ключ без синтеза и без расхода баланса Deepgram.'
+      : 'Обновить модели и голоса и проверить ключ без синтеза. Запрос может учитываться в квоте API.';
   test.onclick = () => { void load(true); };
+  if (provider === 'supertonic') {
+    const setup = document.createElement('details'), summary = document.createElement('summary'); summary.textContent = 'Подключение Supertonic'; setup.append(summary);
+    const help = document.createElement('p'); help.className = 'model-load-status';
+    help.textContent = 'Запустите локальный сервер Supertonic 3 на компьютере (по умолчанию http://127.0.0.1:7788).';
+    const commands = document.createElement('pre'); commands.textContent = 'pip install "supertonic[serve]"\nsupertonic serve --host 127.0.0.1 --port 7788';
+    setup.append(help, commands); root.append(setup);
+  }
   if (provider === 'piper') {
     const setup = document.createElement('details'), summary = document.createElement('summary'); summary.textContent = 'Подключение Piper'; setup.append(summary);
     const help = document.createElement('p'); help.className = 'model-load-status';

@@ -1,7 +1,8 @@
 import type { ScenarioStep } from './scenario';
-import { normalizeSpeechProviders, speechConfigurationError, type ElevenSpeechSettings, type GeminiSpeechSettings, type SpeechProviderSettings } from './speech-provider-settings';
+import { normalizeSpeechProviders, speechConfigurationError, type ElevenSpeechSettings, type GeminiSpeechSettings, type SpeechProviderSettings, type SupertonicSpeechSettings } from './speech-provider-settings';
 import { synthesizeSystemSpeech, playSpeechAudio, type SpeechTimingContext } from './system-speech';
 import { piperFetch } from './piper-http';
+import { supertonicFetch } from './supertonic-http';
 import { createProviderFetch } from './parallel-runs/provider-fetch';
 import { speakEdgeSpeech, synthesizeEdgeSpeech } from './edge-speech';
 import { canStreamMp3, streamAndPlay } from './streaming-playback';
@@ -18,6 +19,7 @@ const array = (value: unknown): Json[] => Array.isArray(value) ? value.map(objec
 const geminiBase = 'https://generativelanguage.googleapis.com/v1beta';
 const elevenBase = 'https://api.elevenlabs.io';
 export type PiperTransport = typeof piperFetch;
+export type SupertonicTransport = typeof supertonicFetch;
 
 async function checked(response: Response, provider: string, secret = ''): Promise<Response> {
   if (response.ok) return response;
@@ -34,13 +36,18 @@ async function json(fetcher: typeof fetch, url: string, headers: Record<string, 
   return response.json();
 }
 
-export async function fetchSpeechCatalog(provider: 'gemini' | 'elevenlabs' | 'piper' | 'deepgram', settings: SpeechProviderSettings,
-  signal?: AbortSignal, fetcher?: typeof fetch, piper: PiperTransport = piperFetch): Promise<SpeechCatalog> {
+export async function fetchSpeechCatalog(provider: 'gemini' | 'elevenlabs' | 'piper' | 'supertonic' | 'deepgram', settings: SpeechProviderSettings,
+  signal?: AbortSignal, fetcher?: typeof fetch, piper: PiperTransport = piperFetch, supertonic: SupertonicTransport = supertonicFetch): Promise<SpeechCatalog> {
   signal = requestSignal(signal, 20_000);
   if (provider === 'piper') {
     const response = await piper(settings.piper.url, 'voices', undefined, signal);
     await checked(response, 'Piper');
     return { models: [], voices: parsePiperVoices(await response.json()) };
+  }
+  if (provider === 'supertonic') {
+    const response = await supertonic(settings.supertonic.url, 'v1/styles', undefined, signal);
+    await checked(response, 'Supertonic');
+    return { models: [], voices: parseSupertonicStyles(await response.json()) };
   }
   if (provider === 'deepgram') {
     return fetchDeepgramSpeechCatalog(settings.deepgram.apiKey, signal, fetcher);
@@ -123,6 +130,21 @@ export function parsePiperVoices(body: unknown): SpeechVoice[] {
   }).sort((left, right) => left.id.localeCompare(right.id));
 }
 
+export function parseSupertonicStyles(body: unknown): SpeechVoice[] {
+  const raw = Array.isArray(body) ? body : Array.isArray(object(body).styles) ? (object(body).styles as unknown[]) : [];
+  const voices: SpeechVoice[] = [];
+  for (const entry of raw) {
+    const id = typeof entry === 'string' ? entry.trim() : typeof object(entry).name === 'string' ? String(object(entry).name).trim() : '';
+    if (!id) continue;
+    const kind = typeof entry === 'object' && entry !== null && typeof object(entry).kind === 'string' ? String(object(entry).kind) : '';
+    const label = /^F\d+$/.test(id) ? `${id} · женский`
+      : /^M\d+$/.test(id) ? `${id} · мужской`
+      : kind && kind !== 'builtin' ? `${id} · ${kind}` : id;
+    voices.push({ id, name: label });
+  }
+  return voices;
+}
+
 export async function fetchPiperDownloads(url: string, signal?: AbortSignal): Promise<SpeechVoice[]> {
   const response = await piperFetch(url, 'all-voices', undefined, requestSignal(signal, 30_000));
   await checked(response, 'Piper');
@@ -180,7 +202,7 @@ export function speechHasOwnPlayer(step: Pick<ScenarioStep, 'speechProvider' | '
 /** Whether the step's speech plays while it is synthesized. */
 export function speechStreams(step: Pick<ScenarioStep, 'speechProvider' | 'speechProviders'>): boolean {
   const provider = step.speechProvider ?? 'system';
-  if (provider === 'deepgram') return true;
+  if (provider === 'deepgram' || provider === 'supertonic') return true;
   if (provider === 'edge' || provider === 'elevenlabs') return canStreamMp3();
   return provider === 'gemini' && geminiStreams(normalizeSpeechProviders(step.speechProviders).gemini.model);
 }
@@ -383,8 +405,120 @@ export async function streamGeminiSpeech(config: GeminiSpeechSettings, text: str
   return pcmToWav(joined, rate);
 }
 
+function extractWavPcm(wav: Uint8Array): { pcm: Uint8Array; rate: number } {
+  if (wav.length < 44) throw new Error('Supertonic вернул повреждённое аудио.');
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  const tag = (offset: number) => String.fromCharCode(wav[offset], wav[offset + 1], wav[offset + 2], wav[offset + 3]);
+  if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') throw new Error('Supertonic вернул неподдерживаемый формат аудио.');
+  let audioFormat = 1, channels = 1, rate = 44100, bitsPerSample = 16;
+  let dataOffset = -1, dataSize = 0;
+  let offset = 12;
+  while (offset + 8 <= wav.length) {
+    const id = tag(offset);
+    const size = view.getUint32(offset + 4, true);
+    const body = offset + 8;
+    if (id === 'fmt ' && body + 16 <= wav.length) {
+      audioFormat = view.getUint16(body, true);
+      channels = view.getUint16(body + 2, true) || 1;
+      rate = view.getUint32(body + 4, true) || 44100;
+      bitsPerSample = view.getUint16(body + 14, true) || 16;
+    } else if (id === 'data') {
+      dataOffset = body;
+      dataSize = Math.min(size, wav.length - body);
+      break;
+    }
+    offset = body + size + (size % 2);
+  }
+  if (dataOffset < 0 || dataSize <= 0) throw new Error('Supertonic вернул пустое аудио.');
+  if (audioFormat === 1 && bitsPerSample === 16 && channels === 1) {
+    return { pcm: wav.subarray(dataOffset, dataOffset + (dataSize & ~1)), rate };
+  }
+  const bytesPerSample = bitsPerSample / 8;
+  const frameSize = bytesPerSample * channels;
+  const frames = Math.floor(dataSize / frameSize);
+  const out = new Uint8Array(frames * 2);
+  const outView = new DataView(out.buffer);
+  for (let i = 0; i < frames; i++) {
+    let sum = 0;
+    for (let ch = 0; ch < channels; ch++) {
+      const pos = dataOffset + i * frameSize + ch * bytesPerSample;
+      if (audioFormat === 3 && bitsPerSample === 32) sum += view.getFloat32(pos, true);
+      else if (audioFormat === 1 && bitsPerSample === 16) sum += view.getInt16(pos, true) / 32768;
+    }
+    const sample = Math.max(-1, Math.min(1, sum / channels));
+    outView.setInt16(i * 2, sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767), true);
+  }
+  return { pcm: out, rate };
+}
+
+function splitSupertonicChunks(text: string, maxLength = 320): string[] {
+  const chunks: string[] = [];
+  const pushPiece = (piece: string) => {
+    let rest = piece.trim();
+    while (rest.length > maxLength) {
+      let cut = rest.lastIndexOf(' ', maxLength);
+      if (cut < Math.floor(maxLength / 2)) cut = maxLength;
+      const head = rest.slice(0, cut).trim();
+      if (head) chunks.push(head);
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) chunks.push(rest);
+  };
+  for (const paragraph of text.split(/\r?\n+/)) {
+    const trimmed = paragraph.trim();
+    if (!trimmed) continue;
+    const sentences = trimmed.match(/[^.!?…]+(?:[.!?…]+["'»”’)\]]*|$)/g) ?? [trimmed];
+    for (const sentence of sentences) pushPiece(sentence);
+  }
+  return chunks.length ? chunks : [text.trim()];
+}
+
+function supertonicChunkLang(configured: string, chunk: string): string {
+  const lang = configured.trim();
+  if (lang) return lang;
+  const hasCyrillic = /[А-Яа-яЁё]/.test(chunk);
+  const hasLatin = /[A-Za-z]/.test(chunk);
+  if (hasCyrillic && !hasLatin) return 'ru';
+  if (hasLatin && !hasCyrillic) return 'en';
+  return 'na';
+}
+
+// Synthesizes sentence by sentence so audio begins immediately after the first sentence.
+export async function streamSupertonicSpeech(config: SupertonicSpeechSettings, text: string, signal: AbortSignal | undefined,
+  onPcm: (chunk: Uint8Array, rate: number) => void, onMark?: (mark: SpeechMark) => void, supertonic: SupertonicTransport = supertonicFetch): Promise<Blob> {
+  const chunks = splitSupertonicChunks(text);
+  const pieces: Uint8Array[] = [];
+  let sampleRate = 44100;
+  let elapsedSeconds = 0;
+  for (const chunk of chunks) {
+    signal?.throwIfAborted();
+    const response = await supertonic(config.url, 'v1/tts', {
+      text: chunk,
+      voice: config.voice,
+      lang: supertonicChunkLang(config.lang, chunk),
+      speed: config.speed,
+      ...(config.steps !== undefined ? { steps: config.steps } : {}),
+      response_format: 'wav',
+    }, requestSignal(signal, 120_000));
+    await checked(response, 'Supertonic');
+    const wav = new Uint8Array(await response.arrayBuffer());
+    const { pcm, rate } = extractWavPcm(wav);
+    if (!pcm.length) continue;
+    sampleRate = rate;
+    const duration = (pcm.length / 2) / rate;
+    onMark?.({ kind: 'SentenceBoundary', text: chunk, from: elapsedSeconds, to: elapsedSeconds + duration });
+    elapsedSeconds += duration;
+    pieces.push(pcm);
+    onPcm(pcm, rate);
+  }
+  if (!pieces.length) throw new Error('Supertonic вернул пустое аудио.');
+  const joined = new Uint8Array(pieces.reduce((size, piece) => size + piece.length, 0));
+  pieces.reduce((offset, piece) => { joined.set(piece, offset); return offset + piece.length; }, 0);
+  return pcmToWav(joined, sampleRate);
+}
+
 export async function synthesizeProviderSpeech(step: ScenarioStep, text: string, signal?: AbortSignal,
-  fetcher: typeof fetch = fetch, piper: PiperTransport = piperFetch): Promise<Blob> {
+  fetcher: typeof fetch = fetch, piper: PiperTransport = piperFetch, supertonic: SupertonicTransport = supertonicFetch): Promise<Blob> {
   signal?.throwIfAborted();
   if (!text.trim()) throw new Error('Нет текста для озвучки.');
   const provider = step.speechProvider ?? 'system';
@@ -393,6 +527,9 @@ export async function synthesizeProviderSpeech(step: ScenarioStep, text: string,
   if (provider === 'system') return synthesizeSystemSpeech(text, signal, step.speechSettings);
   const settings = normalizeSpeechProviders(step.speechProviders);
   if (provider === 'edge') return synthesizeEdgeSpeech(text, settings.edge, signal);
+  if (provider === 'supertonic') {
+    return streamSupertonicSpeech(settings.supertonic, text, signal, () => {}, undefined, supertonic);
+  }
   const timeoutSignal = requestSignal(signal, 120_000);
   let response: Response;
   if (provider === 'piper') {
@@ -502,8 +639,10 @@ export function createSpeechProvider(step: ScenarioStep, onWaiting?: (waiting: b
             ? await streamAndPlay(settings.elevenlabs.volume, signal, sink => streamElevenSpeech(settings.elevenlabs, text, signal, limitedFetch, sink.mp3, sink.mark), onAudio, scope, timing)
             : snapshot.speechProvider === 'deepgram'
               ? await streamAndPlay(settings.deepgram.volume, signal, sink => streamDeepgramSpeech(settings.deepgram, text, signal, sink.pcm, undefined, sink.mark), onAudio, scope, timing)
-              // Only the chosen provider speaks: a failure is the step's error, no other voice replaces it.
-              : await speakEdgeSpeech(text, edge, signal, onAudio, scope, timing);
+              : snapshot.speechProvider === 'supertonic'
+                ? await streamAndPlay(settings.supertonic.volume, signal, sink => streamSupertonicSpeech(settings.supertonic, text, signal, sink.pcm, sink.mark), onAudio, scope, timing)
+                // Only the chosen provider speaks: a failure is the step's error, no other voice replaces it.
+                : await speakEdgeSpeech(text, edge, signal, onAudio, scope, timing);
         console.info('[speech-timing] complete', {
           id: timing.id, provider, mode: 'stream',
           totalMs: Math.round(performance.now() - timing.startedAt), bytes: audio.size,

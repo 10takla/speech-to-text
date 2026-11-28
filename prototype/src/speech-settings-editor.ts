@@ -64,6 +64,7 @@ export function mountSpeechProvider(parent: HTMLElement, step: ScenarioStep, sav
   select.add(new Option('Системный движок', 'system'));
   select.add(new Option('Microsoft Edge · нейроголоса', 'edge'));
   select.add(new Option('Piper · локально', 'piper'));
+  select.add(new Option('Supertonic 3 · локально', 'supertonic'));
   select.add(new Option('Google Gemini TTS', 'gemini'));
   select.add(new Option('ElevenLabs', 'elevenlabs'));
   select.add(new Option('Deepgram', 'deepgram'));
