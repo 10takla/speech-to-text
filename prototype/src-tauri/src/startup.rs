@@ -15,6 +15,43 @@ fn mode_in(command: &str) -> Option<&'static str> {
         .find_map(|value| MODES.into_iter().find(|mode| *mode == value))
 }
 
+#[cfg(windows)]
+pub fn configure_process_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, HIGH_PRIORITY_CLASS,
+    };
+
+    unsafe {
+        let process = GetCurrentProcess();
+        if SetPriorityClass(process, HIGH_PRIORITY_CLASS) == 0 {
+            log::warn!(
+                "Не удалось установить высокий приоритет процесса: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let throttling = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        if SetProcessInformation(
+            process,
+            ProcessPowerThrottling,
+            (&raw const throttling).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        ) == 0
+        {
+            log::warn!(
+                "Не удалось отключить режим энергосбережения (EcoQoS): {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 pub fn restore(app: &AppHandle) -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = mode_in(&args.join(" ")).unwrap_or("window");

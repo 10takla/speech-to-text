@@ -210,6 +210,8 @@ pub fn run() {
         ])
         .setup(|app| {
             #[cfg(windows)]
+            crate::startup::configure_process_priority();
+            #[cfg(windows)]
             if let Err(error) = crate::commands::overlay_interaction::initialize(app.handle()) {
                 log::warn!("Не удалось включить закрепление оверлея: {error}");
             }
