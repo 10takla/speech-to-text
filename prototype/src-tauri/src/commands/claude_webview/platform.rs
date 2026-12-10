@@ -160,41 +160,94 @@ fn process_family(parent: u32) -> Vec<u32> {
     }
 }
 
-fn microphone_active_any(pids: Vec<u32>) -> Result<bool, String> {
-    if pids.is_empty() {
-        return Ok(false);
-    }
-    std::thread::spawn(move || microphone_active_here(&pids))
-        .join()
-        .map_err(|_| "Проверка микрофона Claude WebView прервана".to_string())?
-}
-
-fn microphone_active_here(pids: &[u32]) -> Result<bool, String> {
-    use windows::{core::Interface, Win32::{Media::Audio::*, System::Com::*}};
+fn has_active_capture_session(
+    enumerator: &windows::Win32::Media::Audio::IMMDeviceEnumerator,
+    pids: &[u32],
+) -> windows::core::Result<bool> {
+    use windows::{core::Interface, Win32::Media::Audio::*, Win32::System::Com::CLSCTX_ALL};
     unsafe {
-        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if initialized.is_err() {
-            return Err("Не удалось проверить микрофон Claude WebView".into());
-        }
-        let result = (|| -> windows::core::Result<bool> {
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let devices = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
-            for index in 0..devices.GetCount()? {
-                let device = devices.Item(index)?;
-                let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
-                let sessions = manager.GetSessionEnumerator()?;
-                for session_index in 0..sessions.GetCount()? {
-                    let control = sessions.GetSession(session_index)?;
-                    let control2: IAudioSessionControl2 = control.cast()?;
-                    if pids.contains(&control2.GetProcessId()?) && control.GetState()? == AudioSessionStateActive {
-                        return Ok(true);
-                    }
+        let devices = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        for index in 0..devices.GetCount()? {
+            let device = devices.Item(index)?;
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            for session_index in 0..sessions.GetCount()? {
+                let control = sessions.GetSession(session_index)?;
+                let control2: IAudioSessionControl2 = control.cast()?;
+                if pids.contains(&control2.GetProcessId()?) && control.GetState()? == AudioSessionStateActive {
+                    return Ok(true);
                 }
             }
-            Ok(false)
-        })();
-        CoUninitialize();
-        result.map_err(|error| format!("Проверка микрофона: {error}"))
+        }
+        Ok(false)
+    }
+}
+
+fn wait_for_microphone_active(
+    browser_pid: u32,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    use std::sync::{atomic::AtomicBool, mpsc, Arc};
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+    if browser_pid == 0 {
+        return Ok(false);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let (tx, rx) = mpsc::sync_channel::<bool>(1);
+
+    std::thread::spawn(move || {
+        unsafe {
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                let _ = tx.send(false);
+                return;
+            }
+            let enumerator: windows::core::Result<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
+            if let Ok(enumerator) = enumerator {
+                let mut family = process_family(browser_pid);
+                let mut last_family_refresh = Instant::now();
+                while !stop_worker.load(Ordering::Relaxed) {
+                    if last_family_refresh.elapsed() >= Duration::from_millis(200) {
+                        family = process_family(browser_pid);
+                        last_family_refresh = Instant::now();
+                    }
+                    if matches!(has_active_capture_session(&enumerator, &family), Ok(true)) {
+                        let _ = tx.send(true);
+                        CoUninitialize();
+                        return;
+                    }
+                    sleep(Duration::from_millis(15));
+                }
+            }
+            CoUninitialize();
+            let _ = tx.send(false);
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancelled() {
+            stop.store(true, Ordering::Relaxed);
+            return Err(CANCELLED.into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            stop.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(25))) {
+            Ok(active) => {
+                stop.store(true, Ordering::Relaxed);
+                return Ok(active);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+        }
     }
 }
 
@@ -522,10 +575,15 @@ fn start_dictation(app: &AppHandle, run_id: &str, cancelled: &dyn Fn() -> bool) 
         state.error = None;
     }
 
-    ping_page(app);
-    log::info!("Claude WebView start(run_id={run_id}): waiting for bridge ready");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    {
+    let already_ready = BRIDGE
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .is_some_and(|s| s.is_ready());
+    if !already_ready {
+        ping_page(app);
+        log::info!("Claude WebView start(run_id={run_id}): waiting for bridge ready");
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut guard = BRIDGE.lock().map_err(|e| e.to_string())?;
         while !guard.as_ref().is_some_and(|s| s.is_ready()) {
             if cancelled() {
@@ -593,27 +651,26 @@ fn start_dictation(app: &AppHandle, run_id: &str, cancelled: &dyn Fn() -> bool) 
     }
 
     let ui_ready_ms = begun.elapsed().as_millis();
-    let mic_deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < mic_deadline {
-        if cancelled() {
-            clear_owner(run_id);
-            let _ = send_cmd(app, "cancel");
-            return Err(CANCELLED.into());
-        }
-        let family = process_family(browser_pid);
-        if microphone_active_any(family).unwrap_or(false) {
+    match wait_for_microphone_active(browser_pid, Duration::from_secs(4), cancelled) {
+        Ok(true) => {
             log::info!(
                 "Claude WebView recording started: UI ready in {ui_ready_ms} ms, mic active at {} ms",
                 begun.elapsed().as_millis()
             );
             return Ok(());
         }
-        sleep(Duration::from_millis(30));
+        Ok(false) => {
+            log::warn!(
+                "Claude WebView: UI started in {ui_ready_ms} ms, but WebView2 audio capture session was not observed within 4 s; continuing"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            clear_owner(run_id);
+            let _ = send_cmd(app, "cancel");
+            return Err(err);
+        }
     }
-    log::warn!(
-        "Claude WebView: UI started in {ui_ready_ms} ms, but WebView2 audio capture session was not observed within 4 s; continuing"
-    );
-    Ok(())
 }
 
 pub fn finished(run_id: &str, live: bool, known: Option<&str>) -> Result<Poll, String> {
