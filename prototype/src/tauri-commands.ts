@@ -20,6 +20,15 @@ type CommandContract = {
   stop_claude_chat_dictation: { args: { runId: string; afterStopMs?: number; firstWordWaitMs?: number }; result: string };
   poll_claude_chat_dictation: { args: { runId: string; live: boolean; known: string | null }; result: { finished: boolean; text: string | null } };
   cancel_claude_chat: { args: { runId: string } | undefined; result: void };
+  open_claude_webview: { args: undefined; result: void };
+  hide_claude_webview: { args: undefined; result: void };
+  claude_webview_visible: { args: undefined; result: boolean };
+  prepare_claude_webview: { args: { enabled: boolean }; result: void };
+  claude_webview_running: { args: undefined; result: boolean };
+  start_claude_webview_dictation: { args: { runId: string }; result: void };
+  stop_claude_webview_dictation: { args: { runId: string; afterStopMs?: number; firstWordWaitMs?: number }; result: string };
+  poll_claude_webview_dictation: { args: { runId: string; live: boolean; known: string | null }; result: { finished: boolean; text: string | null } };
+  cancel_claude_webview: { args: { runId?: string } | undefined; result: void };
   open_antigravity_cli: { args: undefined; result: void };
   hide_antigravity_cli: { args: undefined; result: void };
   antigravity_cli_visible: { args: undefined; result: boolean };

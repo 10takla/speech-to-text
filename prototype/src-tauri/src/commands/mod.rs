@@ -7,6 +7,8 @@ mod claude_code;
 pub use claude_code::{open_claude_code, hide_claude_code, claude_code_visible, cancel_claude_code, claude_code_running, start_claude_dictation, stop_claude_dictation, poll_claude_dictation, prepare_claude_code};
 mod claude_chat;
 pub use claude_chat::{open_claude_chat, hide_claude_chat, claude_chat_visible, prepare_claude_chat, claude_chat_running, start_claude_chat_dictation, stop_claude_chat_dictation, poll_claude_chat_dictation, cancel_claude_chat};
+mod claude_webview;
+pub use claude_webview::{open_claude_webview, hide_claude_webview, claude_webview_visible, prepare_claude_webview, claude_webview_running, start_claude_webview_dictation, stop_claude_webview_dictation, poll_claude_webview_dictation, cancel_claude_webview};
 mod antigravity_cli;
 pub use antigravity_cli::{open_antigravity_cli, hide_antigravity_cli, antigravity_cli_visible, cancel_antigravity_cli, antigravity_cli_running, start_antigravity_dictation, stop_antigravity_dictation, poll_antigravity_dictation, prepare_antigravity_cli};
 mod clipboard;

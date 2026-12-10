@@ -69,6 +69,7 @@ function saveSettingsPreservingOverlayPosition(value: typeof settings) {
   void syncClaudeCodeConsole();
   void syncAntigravityCliConsole();
   void syncClaudeChatWindow();
+  void syncClaudeWebviewWindow();
 }
 // The hidden Claude Code / Antigravity CLI consoles start once some enabled
 // scenario begins with them and close when none does.
@@ -116,6 +117,21 @@ async function syncClaudeChatWindow() {
   } catch (error) {
     if (claudeChatWindowWanted === wanted) claudeChatWindowWanted = undefined;
     console.warn('Не удалось подготовить Claude Chat:', error);
+  }
+}
+let claudeWebviewWindowWanted: boolean | undefined;
+async function syncClaudeWebviewWindow() {
+  if (isAndroid || !isTauri() || !/Windows/i.test(navigator.userAgent)) return;
+  const wanted = settings.scenarios.some(scenario => scenario.enabled && scenario.steps[0]?.type === 'claudeWebview'
+    && scenario.steps[0].enabled);
+  if (wanted === claudeWebviewWindowWanted) return;
+  claudeWebviewWindowWanted = wanted;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invokeCommand(invoke, 'prepare_claude_webview', { enabled: wanted });
+  } catch (error) {
+    if (claudeWebviewWindowWanted === wanted) claudeWebviewWindowWanted = undefined;
+    console.warn('Не удалось подготовить Claude Chat (встроенный):', error);
   }
 }
 function refreshScenarioResetState() {

@@ -6,9 +6,9 @@ import type { ScenarioStep } from './scenario';
 import { normalizeAfterStopMs, normalizeFirstWordWaitMs } from './recording-stop';
 
 type WindowCommands = {
-  open: 'open_claude_code' | 'open_antigravity_cli' | 'open_claude_chat';
-  hide: 'hide_claude_code' | 'hide_antigravity_cli' | 'hide_claude_chat';
-  visible: 'claude_code_visible' | 'antigravity_cli_visible' | 'claude_chat_visible';
+  open: 'open_claude_code' | 'open_antigravity_cli' | 'open_claude_chat' | 'open_claude_webview';
+  hide: 'hide_claude_code' | 'hide_antigravity_cli' | 'hide_claude_chat' | 'hide_claude_webview';
+  visible: 'claude_code_visible' | 'antigravity_cli_visible' | 'claude_chat_visible' | 'claude_webview_visible';
 };
 
 function mountAfterStopSetting(root: HTMLElement, step: ScenarioStep, save: () => void, label: string) {
@@ -145,5 +145,13 @@ export function mountClaudeChatSettings(root: HTMLElement, step: ScenarioStep, s
     open: 'open_claude_chat',
     hide: 'hide_claude_chat',
     visible: 'claude_chat_visible',
+  });
+}
+
+export function mountClaudeWebviewSettings(root: HTMLElement, step: ScenarioStep, save: () => void) {
+  mountCliDictationSettings(root, step, save, 'Claude Chat (встроенный)', {
+    open: 'open_claude_webview',
+    hide: 'hide_claude_webview',
+    visible: 'claude_webview_visible',
   });
 }
